@@ -117,3 +117,21 @@ func (c *Clients) WaitForDriverUpgradeDone(ctx context.Context, timeout time.Dur
 		return true, nil
 	})
 }
+
+// WaitForGPUAllocatable waits until the node advertises at least one allocatable GPU.
+func (c *Clients) WaitForGPUAllocatable(ctx context.Context, nodeName string, timeout time.Duration) error {
+	return waitForGPUAllocatable(ctx, pollInterval, timeout, func(ctx context.Context) (*corev1.Node, error) {
+		return c.GetNode(ctx, nodeName)
+	})
+}
+
+func waitForGPUAllocatable(ctx context.Context, interval, timeout time.Duration, getNode func(context.Context) (*corev1.Node, error)) error {
+	return wait.PollUntilContextTimeout(ctx, interval, timeout, true, func(ctx context.Context) (bool, error) {
+		node, err := getNode(ctx)
+		if err != nil {
+			return false, nil
+		}
+		allocatableGPUs := node.Status.Allocatable[GPUResourceName]
+		return allocatableGPUs.Value() > 0, nil
+	})
+}
