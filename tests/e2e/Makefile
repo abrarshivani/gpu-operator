@@ -24,6 +24,8 @@ TARGET_DRIVER_VERSION ?= $(shell sed -n 's/^: $${TARGET_DRIVER_VERSION:="\(.*\)"
 
 LOG_DIR ?= /tmp/logs
 
+VALUES_FILE ?= $(CURDIR)/verbose-logging-values.yaml
+
 GINKGO_LABEL_FILTER ?= clusterpolicy
 
 .PHONY: e2e-test
@@ -40,7 +42,7 @@ e2e-test:
 		-operator-version=$(OPERATOR_VERSION) \
 		-helm-chart=$(HELM_CHART) \
 		$(if $(HELM_CHART_VERSION),-helm-chart-version=$(HELM_CHART_VERSION)) \
-		$(if $(VALUES_FILE),-values-file=$(VALUES_FILE)) \
+		-values-file=$(VALUES_FILE) \
 		$(if $(CONTAINER_RUNTIME),-container-runtime=$(CONTAINER_RUNTIME)) \
 		$(if $(TARGET_DRIVER_VERSION),-target-driver-version=$(TARGET_DRIVER_VERSION)) \
 		-log-dir=$(LOG_DIR) \

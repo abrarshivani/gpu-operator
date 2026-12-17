@@ -1,0 +1,14 @@
+operator:
+  logging:
+    # 2 rather than "debug", which only enables V(1) and drops the operator's V(2) messages.
+    level: 2
+
+toolkit:
+  env:
+    - name: TOOLKIT_DEBUG
+      value: "true"
+
+dcgmExporter:
+  env:
+    - name: DCGM_EXPORTER_DEBUG
+      value: "true"
