@@ -71,7 +71,7 @@ func TestDRADriverSCCAllowsMPSHostPID(t *testing.T) {
 	// the kubelet plugin's ServiceAccount automatically.
 	ds := findDaemonSet(t, objs)
 	foundServiceAccountEnv := false
-	for _, env := range containerByName(t, ds, "gpus").Env {
+	for _, env := range containerByName(t, ds, draGPUContainerName).Env {
 		if env.Name != "SERVICE_ACCOUNT_NAME" {
 			continue
 		}
@@ -157,6 +157,7 @@ func TestGPUClusterOperandSCCs(t *testing.T) {
 			users: []string{
 				"system:serviceaccount:test-operator:nvidia-dra-driver-kubeletplugin",
 				"system:serviceaccount:test-operator:compute-domain-daemon-service-account",
+				"system:serviceaccount:test-operator:nvidia-gpu-config-manager-dra",
 			},
 			render: func(t *testing.T, catalog InfoCatalog) []*unstructured.Unstructured {
 				s := newTestDRAState(t)

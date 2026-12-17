@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -243,6 +244,78 @@ func TestDriverGDSKernelModuleType(t *testing.T) {
 	}
 }
 
+func TestGetManifestObjectsEquivalentDefaultHostRoots(t *testing.T) {
+	scheme := driverTestScheme(t)
+	driver := newDriverCR("driver-a")
+	c := newDriverFakeClient(scheme, newGPUNode("gpu-node", driver.Name))
+	driverState := newTestStateDriver(t, c, scheme)
+	catalog := driverInfoCatalog(fakeClusterInfo{})
+
+	catalog.Add(InfoTypeHostRoot, "")
+	objects, err := driverState.getManifestObjects(t.Context(), driver, catalog)
+	require.NoError(t, err)
+	before, err := getDaemonsetFromObjects(objects)
+	require.NoError(t, err)
+
+	catalog.Add(InfoTypeHostRoot, "/")
+	objects, err = driverState.getManifestObjects(t.Context(), driver, catalog)
+	require.NoError(t, err)
+	after, err := getDaemonsetFromObjects(objects)
+	require.NoError(t, err)
+	require.Equal(t, before.Spec.Template, after.Spec.Template)
+}
+
+func TestPreserveDriverDaemonSetLegacyHostRootDigest(t *testing.T) {
+	for name, newDefaultManagerImage := range map[string]string{
+		"same manager image":        "",
+		"new default manager image": "nvcr.io/nvidia/cloud-native/k8s-driver-manager:updated",
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := driverTestScheme(t)
+			driver := newDriverCR("driver-a")
+			c := newDriverFakeClient(scheme)
+			driverState := newTestStateDriver(t, c, scheme)
+			data := getMinimalDriverRenderData()
+			legacyDigest := data.ConfigDigest()
+			objects, err := driverState.renderManifestObjects(t.Context(), data)
+			require.NoError(t, err)
+			obj, err := getObjectOfKind(objects, "DaemonSet")
+			require.NoError(t, err)
+			require.NoError(t, controllerutil.SetControllerReference(driver, obj, scheme))
+			driverState.addStateSpecificLabels(obj)
+			hash := utils.GetObjectHash(obj)
+			legacy, err := getDaemonsetFromObjects(objects)
+			require.NoError(t, err)
+			legacy.Annotations[consts.NvidiaAnnotationHashKey] = hash
+			require.NoError(t, c.Create(t.Context(), legacy))
+
+			data.HostRoot = "/"
+			if newDefaultManagerImage != "" {
+				driver.Spec.Manager.Image = ""
+				data.Driver.ManagerImagePath = newDefaultManagerImage
+			}
+			render := func() *appsv1.DaemonSet {
+				t.Helper()
+				desired, err := driverState.renderManifestObjects(t.Context(), data)
+				require.NoError(t, err)
+				desired, err = driverState.preserveDriverDaemonSetConfig(t.Context(), desired, driver, *data)
+				require.NoError(t, err)
+				ds, err := getDaemonsetFromObjects(desired)
+				require.NoError(t, err)
+				return ds
+			}
+			preserved := render()
+			require.Equal(t, legacy.Spec.Template, preserved.Spec.Template)
+			require.Equal(t, legacyDigest, driverconfig.DriverConfigDigestFromPodSpec(&preserved.Spec.Template.Spec))
+
+			data.Driver.ImagePath = "nvcr.io/nvidia/driver:updated"
+			updated := render()
+			require.Equal(t, data.ConfigDigest(), driverconfig.DriverConfigDigestFromPodSpec(&updated.Spec.Template.Spec))
+			require.NotEqual(t, legacyDigest, data.ConfigDigest())
+		})
+	}
+}
+
 func TestNewStateDriverBadManifestDir(t *testing.T) {
 	_, err := NewStateDriver(nil, "", nil, "/nonexistent/manifest/dir")
 	require.ErrorContains(t, err, "failed to get files from manifest directory")
@@ -371,6 +444,70 @@ func TestGetManifestObjectsRuntimeSpecError(t *testing.T) {
 
 	require.ErrorContains(t, err, "failed to construct cluster runtime spec")
 	require.ErrorContains(t, err, errOpenshiftVersion.Error())
+}
+
+func TestGetManifestObjectsContainerRuntimeError(t *testing.T) {
+	scheme := driverTestScheme(t)
+	errRuntime := errors.New("injected container runtime error")
+	catalog := driverInfoCatalog(fakeClusterInfo{containerRuntimeErr: errRuntime})
+
+	t.Run("no node pools", func(t *testing.T) {
+		driverState := newTestStateDriver(t, newDriverFakeClient(scheme), scheme)
+
+		objects, err := driverState.getManifestObjects(context.Background(), newDriverCR("driver-a"), catalog)
+
+		require.NoError(t, err)
+		assert.Empty(t, objects)
+	})
+
+	t.Run("one node pool", func(t *testing.T) {
+		driverState := newTestStateDriver(t, newDriverFakeClient(scheme, newGPUNode("gpu-node", "driver-a")), scheme)
+
+		_, err := driverState.getManifestObjects(context.Background(), newDriverCR("driver-a"), catalog)
+
+		require.ErrorIs(t, err, errRuntime)
+		require.ErrorContains(t, err, "failed to retrieve container runtime")
+	})
+
+	t.Run("precompiled drivers", func(t *testing.T) {
+		node := newGPUNode("gpu-node", "driver-a")
+		node.Labels[nfdKernelLabelKey] = "5.14.0-427.el9.x86_64"
+		driverState := newTestStateDriver(t, newDriverFakeClient(scheme, node), scheme)
+		driverCR := newDriverCR("driver-a")
+		driverCR.Spec.UsePrecompiled = new(true)
+
+		_, err := driverState.getManifestObjects(context.Background(), driverCR, catalog)
+
+		require.NoError(t, err)
+	})
+}
+
+func TestGetManifestObjectsRHELSubscriptionByRuntime(t *testing.T) {
+	scheme := driverTestScheme(t)
+	testCases := []struct {
+		runtime            string
+		expectSubscription bool
+	}{
+		{runtime: consts.Containerd, expectSubscription: true},
+		{runtime: consts.CRIO, expectSubscription: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.runtime, func(t *testing.T) {
+			node := newGPUNodeOS("gpu-node", "driver-a", "rhel", "9.4")
+			node.Labels[nfdOSVersionIDMajorLabelKey] = "9"
+			driverState := newTestStateDriver(t, newDriverFakeClient(scheme, node), scheme)
+			catalog := driverInfoCatalog(fakeClusterInfo{containerRuntime: tc.runtime})
+
+			objects, err := driverState.getManifestObjects(context.Background(), newDriverCR("driver-a"), catalog)
+			require.NoError(t, err)
+
+			daemonSet, err := getDaemonsetFromObjects(objects)
+			require.NoError(t, err)
+			driverContainer := containerByName(t, daemonSet, "nvidia-driver-ctr")
+			assert.Equal(t, tc.expectSubscription, hasSubscriptionVolumeMount(driverContainer.VolumeMounts))
+		})
+	}
 }
 
 func TestGetManifestObjectsNodeListError(t *testing.T) {
@@ -602,7 +739,7 @@ func TestGetManifestObjectsHandleDefaultImagesError(t *testing.T) {
 	driverState := newTestStateDriver(t, fakeClient, scheme)
 
 	// Clearing the Manager fields makes rendering fall back to DRIVER_MANAGER_IMAGE,
-	// which is the only path on which handleDefaultImagesInObjects Gets the
+	// which is the only path on which preserveDriverDaemonSetConfig Gets the
 	// current DaemonSet.
 	driverCR := newDriverCR("driver-a")
 	driverCR.Spec.Manager.Repository = ""
@@ -682,11 +819,26 @@ func TestSyncCreateOrUpdateError(t *testing.T) {
 
 func TestSyncGetSyncStateError(t *testing.T) {
 	scheme := driverTestScheme(t)
-	// getSyncState reads back the applied objects as unstructured, so failing only
-	// those Gets leaves the earlier Sync steps working.
-	fakeClient := newDriverClientWithInterceptors(scheme,
-		failingGetInterceptor[*unstructured.Unstructured](errors.New("injected get error")),
-		newGPUNode("gpu-node", "driver-a"))
+	// The cache misses the ServiceAccount and the API reports it already exists.
+	// getSyncState must read it again because Create returned no object.
+	serviceAccountReads := 0
+	fakeClient := newDriverClientWithInterceptors(scheme, interceptor.Funcs{
+		Get: func(ctx context.Context, wrappedClient client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+			if _, ok := object.(*corev1.ServiceAccount); ok {
+				serviceAccountReads++
+				if serviceAccountReads == 2 {
+					return errors.New("injected get error")
+				}
+			}
+			return wrappedClient.Get(ctx, key, object, opts...)
+		},
+		Create: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+			if object.GetObjectKind().GroupVersionKind() == corev1.SchemeGroupVersion.WithKind("ServiceAccount") {
+				return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "serviceaccounts"}, object.GetName())
+			}
+			return wrappedClient.Create(ctx, object, opts...)
+		},
+	}, newGPUNode("gpu-node", "driver-a"))
 	driverState := newTestStateDriver(t, fakeClient, scheme)
 
 	syncState, err := driverState.Sync(context.Background(), newDriverCR("driver-a"), driverInfoCatalog(fakeClusterInfo{}))
@@ -754,7 +906,7 @@ func TestHandleDefaultImagesNoDaemonSet(t *testing.T) {
 	renderData := getMinimalDriverRenderData()
 	objects := []*unstructured.Unstructured{newConfigMapUnstructured("cm", "test-operator")}
 
-	_, err := driverState.handleDefaultImagesInObjects(context.Background(), objects, driverCR, *renderData)
+	_, err := driverState.preserveDriverDaemonSetConfig(context.Background(), objects, driverCR, *renderData)
 
 	require.ErrorContains(t, err, "error getting DaemonSet from unstructured objects")
 }
@@ -772,7 +924,7 @@ func TestHandleDefaultImagesCurrentImageMatches(t *testing.T) {
 	driverCR := newDriverCR("driver-a")
 	driverCR.Spec.Manager.Image = ""
 
-	objectsWithDefaultImages, err := driverState.handleDefaultImagesInObjects(context.Background(), desiredObjects, driverCR, *renderData)
+	objectsWithDefaultImages, err := driverState.preserveDriverDaemonSetConfig(context.Background(), desiredObjects, driverCR, *renderData)
 
 	require.NoError(t, err)
 	assert.Equal(t, desiredObjects, objectsWithDefaultImages)
@@ -789,7 +941,7 @@ func TestHandleDefaultImagesCurrentGetError(t *testing.T) {
 	renderData := getMinimalDriverRenderData()
 	objects := []*unstructured.Unstructured{newDaemonSetUnstructured("ds-a", "test-operator")}
 
-	_, err := driverState.handleDefaultImagesInObjects(context.Background(), objects, driverCR, *renderData)
+	_, err := driverState.preserveDriverDaemonSetConfig(context.Background(), objects, driverCR, *renderData)
 
 	require.ErrorIs(t, err, errGet)
 	require.ErrorContains(t, err, "failed to get current driver DaemonSet")
@@ -812,7 +964,7 @@ func TestHandleDefaultImagesReRenderError(t *testing.T) {
 		Runtime: &driverRuntimeSpec{Namespace: "test-operator"},
 	}
 
-	_, err := driverState.handleDefaultImagesInObjects(context.Background(), desiredObjects, driverCR, *renderData)
+	_, err := driverState.preserveDriverDaemonSetConfig(context.Background(), desiredObjects, driverCR, *renderData)
 
 	require.ErrorContains(t, err, "failed to render kubernetes manifests")
 }
@@ -831,7 +983,7 @@ func TestHandleDefaultImagesReRenderSetRefError(t *testing.T) {
 	driverCR := newDriverCR("driver-a")
 	driverCR.Spec.Manager.Image = ""
 
-	_, err = driverState.handleDefaultImagesInObjects(context.Background(), desiredObjects, driverCR, *renderData)
+	_, err = driverState.preserveDriverDaemonSetConfig(context.Background(), desiredObjects, driverCR, *renderData)
 
 	require.ErrorContains(t, err, "failed to set controller reference")
 }
@@ -843,7 +995,7 @@ func TestHandleDefaultImagesUnchangedSpecKeepsCurrentImage(t *testing.T) {
 	const currentManagerImage = "custom-manager:1.0"
 
 	// Replicate the production hashing steps so the current DaemonSet carries the
-	// hash handleDefaultImagesInObjects recomputes, making newHash == currentHash.
+	// hash preserveDriverDaemonSetConfig recomputes, making newHash == currentHash.
 	hashDriverState := newTestStateDriver(t, nil, scheme)
 	hashRenderData := getMinimalDriverRenderData()
 	hashRenderData.Driver.ManagerImagePath = currentManagerImage
@@ -866,7 +1018,7 @@ func TestHandleDefaultImagesUnchangedSpecKeepsCurrentImage(t *testing.T) {
 	currentDaemonSet.Annotations = map[string]string{consts.NvidiaAnnotationHashKey: unchangedSpecHash}
 	driverState := newTestStateDriver(t, newDriverFakeClient(scheme, currentDaemonSet), scheme)
 
-	objectsWithDefaultImages, err := driverState.handleDefaultImagesInObjects(context.Background(), desiredObjects, driverCR, *renderData)
+	objectsWithDefaultImages, err := driverState.preserveDriverDaemonSetConfig(context.Background(), desiredObjects, driverCR, *renderData)
 
 	require.NoError(t, err)
 	gotDaemonSet, err := getDaemonsetFromObjects(objectsWithDefaultImages)

@@ -19,7 +19,6 @@ package main
 import (
 	"context"
 	"flag"
-	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -51,6 +50,7 @@ import (
 	"github.com/NVIDIA/gpu-operator/controllers"
 	operatorcache "github.com/NVIDIA/gpu-operator/controllers/cache"
 	"github.com/NVIDIA/gpu-operator/controllers/clusterinfo"
+	"github.com/NVIDIA/gpu-operator/internal/allocator"
 	"github.com/NVIDIA/gpu-operator/internal/info"
 	"github.com/NVIDIA/gpu-operator/internal/predicates"
 	// +kubebuilder:scaffold:imports
@@ -79,6 +79,7 @@ func main() {
 	var probeAddr string
 	var pprofAddr string
 	var renewDeadline time.Duration
+	var leaderElectionWarmup bool
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&pprofAddr, "pprof-bind-address", "",
@@ -95,6 +96,9 @@ func main() {
 			"Only enabled when the --leader-elect flag is set. "+
 			"If undefined, the renew deadline defaults to the controller-runtime manager's default RenewDeadline. "+
 			"By setting this option, the LeaseDuration is also set as RenewDealine + 5s.")
+	flag.BoolVar(&leaderElectionWarmup, "leader-election-warmup", false,
+		"Enable informer cache warmup for the operator's standby replicas. "+
+			"Only enabled when the --leader-elect flag is set.")
 
 	opts := zap.Options{
 		StacktraceLevel: zapcore.PanicLevel,
@@ -105,7 +109,7 @@ func main() {
 	logger := zap.New(zap.UseFlagOptions(&opts))
 	ctrl.SetLogger(logger)
 
-	ctrl.Log.Info(fmt.Sprintf("version: %s", info.GetVersionString()))
+	ctrl.Log.Info("Starting GPU Operator", "version", info.GetVersionString())
 
 	metricsOptions := metricsserver.Options{
 		BindAddress: metricsAddr,
@@ -114,6 +118,12 @@ func main() {
 	webhookServer := webhook.NewServer(webhook.Options{
 		Port: 9443,
 	})
+
+	defaultStack, err := allocator.DefaultStack()
+	if err != nil {
+		logger.Error(err, "Invalid allocator configuration")
+		os.Exit(1)
+	}
 
 	operatorNamespace := os.Getenv("OPERATOR_NAMESPACE")
 
@@ -126,16 +136,17 @@ func main() {
 	}
 
 	options := ctrl.Options{
-		Scheme:                  scheme,
-		Metrics:                 metricsOptions,
-		HealthProbeBindAddress:  probeAddr,
-		PprofBindAddress:        pprofAddr,
-		LeaderElection:          enableLeaderElection,
-		LeaderElectionNamespace: leaderElectionNamespace,
-		LeaderElectionID:        "53822513.nvidia.com",
-		WebhookServer:           webhookServer,
-		Cache:                   operatorcache.Options(operatorNamespace),
-		NewCache:                operatorcache.New,
+		Scheme:                        scheme,
+		Metrics:                       metricsOptions,
+		HealthProbeBindAddress:        probeAddr,
+		PprofBindAddress:              pprofAddr,
+		LeaderElection:                enableLeaderElection,
+		LeaderElectionNamespace:       leaderElectionNamespace,
+		LeaderElectionID:              "53822513.nvidia.com",
+		LeaderElectionReleaseOnCancel: true,
+		WebhookServer:                 webhookServer,
+		Cache:                         operatorcache.Options(operatorNamespace),
+		NewCache:                      operatorcache.New,
 	}
 
 	if enableLeaderElection && int(renewDeadline) != 0 {
@@ -143,6 +154,10 @@ func main() {
 
 		options.RenewDeadline = &renewDeadline
 		options.LeaseDuration = &leaseDuration
+	}
+
+	if enableLeaderElection && leaderElectionWarmup {
+		options.Controller.EnableWarmup = &leaderElectionWarmup
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), options)
@@ -162,6 +177,7 @@ func main() {
 		Log:             ctrl.Log.WithName("controllers").WithName("ClusterPolicy"),
 		Scheme:          mgr.GetScheme(),
 		OperatorMetrics: operatorMetrics,
+		DefaultStack:    defaultStack,
 	}).SetupWithManager(ctx, mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ClusterPolicy")
 		os.Exit(1)
@@ -173,6 +189,7 @@ func main() {
 	clusterUpgradeStateManager, err := upgrade.NewClusterUpgradeStateManager(
 		upgradeLogger,
 		mgr.GetConfig(),
+		mgr.GetClient(),
 		// nolint:staticcheck
 		// TODO: update k8s-operator-libs to leverage events.EventRecorder instead
 		mgr.GetEventRecorderFor("nvidia-gpu-operator"),
@@ -201,6 +218,7 @@ func main() {
 	clusterInfo, err := clusterinfo.New(
 		ctx,
 		clusterinfo.WithKubernetesConfig(mgr.GetConfig()),
+		clusterinfo.WithClient(mgr.GetClient()),
 		clusterinfo.WithOneShot(false),
 	)
 	if err != nil {
@@ -221,8 +239,10 @@ func main() {
 	if err = (&controllers.NodeLabelingReconciler{
 		Namespace: operatorNamespace,
 		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
-		Log:       ctrl.Log.WithName("controllers").WithName("NodeLabeling"),
+
+		Scheme:       mgr.GetScheme(),
+		Log:          ctrl.Log.WithName("controllers").WithName("NodeLabeling"),
+		DefaultStack: defaultStack,
 	}).SetupWithManager(ctx, mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "NodeLabeling")
 		os.Exit(1)
@@ -234,6 +254,7 @@ func main() {
 		Scheme:          mgr.GetScheme(),
 		ClusterInfo:     clusterInfo,
 		OperatorMetrics: operatorMetrics,
+		DefaultStack:    defaultStack,
 	}).SetupWithManager(ctx, mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "GPUCluster")
 		os.Exit(1)
@@ -245,6 +266,10 @@ func main() {
 	}
 	if err := mgr.AddReadyzCheck("check", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
+		os.Exit(1)
+	}
+	if err := mgr.Add(operatorMetrics); err != nil {
+		setupLog.Error(err, "unable to add operator metrics registration")
 		os.Exit(1)
 	}
 

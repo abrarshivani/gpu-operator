@@ -50,14 +50,15 @@ spec:
       - name: {{ . }}
       {{- end }}
       {{- end }}
-      # Gate scheduling on the deploy label only. The node-labeling controller sets it
-      # exclusively on mode=dra nodes and, on a mode flip away from dra, removes it only
-      # after every claim-holding pod on the node is gone, so the kubelet-plugin outlives
-      # the pods whose claims it must unprepare. k8s-driver-manager likewise pauses this
-      # label to drain the plugin (last) across a driver reload.
+      # Node labeling retains this deploy label until claim consumers unprepare,
+      # even when the requested mode changes. Driver manager also uses it to
+      # drain the plugin last during driver reload.
       nodeSelector:
         nvidia.com/gpu.deploy.dra-driver: "true"
       affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            {{- clusterPolicyPodAntiAffinityTerms | yaml | nindent 12 }}
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
@@ -84,7 +85,7 @@ spec:
       {{- end }}
       initContainers:
       - name: driver-validation
-        image: {{ .DRADriver.InitImagePath }}
+        image: {{ .DRADriver.InitImagePath | quote }}
         {{- if .DRADriver.Spec.ImagePullPolicy }}
         imagePullPolicy: {{ .DRADriver.Spec.ImagePullPolicy }}
         {{- end }}
@@ -129,9 +130,60 @@ spec:
           mountPropagation: HostToContainer
         - name: validations
           mountPath: /run/nvidia/validations
+      # Waits until the GPU configuration manager has configured the GPUs for the current driver load.
+      # Always rendered; the container checks at runtime whether the manager is enabled.
+      - name: gpu-config
+        image: {{ .DRADriver.InitImagePath | quote }}
+        {{- if .DRADriver.Spec.ImagePullPolicy }}
+        imagePullPolicy: {{ .DRADriver.Spec.ImagePullPolicy }}
+        {{- end }}
+        command:
+        - nvidia-validator
+        {{- if .DRADriver.InitContainerResources }}
+        resources: {{ .DRADriver.InitContainerResources | toJson }}
+        {{- end }}
+        securityContext:
+          privileged: true
+          # Writes the root-owned validations directory.
+          runAsUser: 0
+        # spec.gpuConfigManager.env replaces an entry of the same name, as on
+        # the ClusterPolicy side.
+        {{- $override := dict }}
+        {{- range .GPUConfigGateEnv }}
+        {{- $_ := set $override .Name true }}
+        {{- end }}
+        env:
+        {{- if not (hasKey $override "COMPONENT") }}
+        - name: COMPONENT
+          value: gpu-config
+        {{- end }}
+        {{- if not (hasKey $override "GPU_CONFIG_STACK") }}
+        - name: GPU_CONFIG_STACK
+          value: dra
+        {{- end }}
+        {{- if not (hasKey $override "NODE_NAME") }}
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        {{- end }}
+        {{- if not (hasKey $override "OPERATOR_NAMESPACE") }}
+        - name: OPERATOR_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        {{- end }}
+        {{- range .GPUConfigGateEnv }}
+        - name: {{ .Name }}
+          value: {{ .Value | quote }}
+        {{- end }}
+        volumeMounts:
+        - name: validations
+          mountPath: /run/nvidia/validations
       containers:
       - name: gpus
-        image: {{ .DRADriver.ImagePath }}
+        terminationMessagePolicy: FallbackToLogsOnError
+        image: {{ .DRADriver.ImagePath | quote }}
         {{- if .DRADriver.Spec.ImagePullPolicy }}
         imagePullPolicy: {{ .DRADriver.Spec.ImagePullPolicy }}
         {{- end }}
@@ -241,7 +293,7 @@ spec:
         - name: driver-install-dir
           mountPath: /driver-root
           mountPropagation: HostToContainer
-        {{- if and .FeatureGates (and (index .FeatureGates "PassthroughSupport") .FeatureGates.PassthroughSupport) }}
+        {{- if .PassthroughSupport }}
         - name: lib-modules
           mountPath: /lib/modules/
           mountPropagation: HostToContainer
@@ -255,7 +307,8 @@ spec:
         {{- end }}
       {{- if .DRADriver.Spec.IsComputeDomainsEnabled }}
       - name: compute-domains
-        image: {{ .DRADriver.ImagePath }}
+        terminationMessagePolicy: FallbackToLogsOnError
+        image: {{ .DRADriver.ImagePath | quote }}
         {{- if .DRADriver.Spec.ImagePullPolicy }}
         imagePullPolicy: {{ .DRADriver.Spec.ImagePullPolicy }}
         {{- end }}
@@ -310,13 +363,17 @@ spec:
           value: {{ .ComputeDomainsHealthcheckPort | quote }}
         - name: GPU_CLIQUE_LABEL_ENABLED
           value: "true"
-        {{- if .FeatureGates }}
+        - name: IMEX_DAEMON_LIFECYCLE
+          value: {{ .DRADriver.IMEXDaemonLifecycle | quote }}
+        {{- if .DRADriver.Spec.FeatureGates }}
         - name: FEATURE_GATES
-          value: {{ convertStringMapToCommaSeparatedString .FeatureGates | quote }}
+          value: {{ convertStringMapToCommaSeparatedString .DRADriver.Spec.FeatureGates | quote }}
         {{- end }}
         {{- range .DRADriver.Spec.ComputeDomains.KubeletPlugin.Env }}
+        {{- if and (ne .Name "IMEX_DAEMON_LIFECYCLE") (ne .Name "IMEX_MODE") (ne .Name "IMEX_ISOLATION") }}
         - name: {{ .Name }}
           value: {{ .Value | quote }}
+        {{- end }}
         {{- end }}
         {{- if gt .ComputeDomainsHealthcheckPort 0 }}
         startupProbe:
@@ -378,7 +435,7 @@ spec:
         hostPath:
           path: /run/nvidia/validations
           type: DirectoryOrCreate
-      {{- if and .FeatureGates (and (index .FeatureGates "PassthroughSupport") .FeatureGates.PassthroughSupport) }}
+      {{- if .PassthroughSupport }}
       # This is needed by `https://github.com/NVIDIA/go-nvlib/pkg/nvpassthrough` pkg
       # to detect the vfio-pci driver variant to use with a GPU.
       - name: lib-modules

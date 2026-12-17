@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"strings"
 
@@ -76,10 +77,13 @@ const (
 	// Deploy labels shared by the ClusterPolicy gpuStateLabels map and the GPUCluster
 	// (DRA) node-labeling path, so each key string has a single definition.
 	driverDeployLabelKey           = "nvidia.com/gpu.deploy.driver"
+	gpuClientDeployLabelKey        = "nvidia.com/gpu.deploy.client"
 	draDriverDeployLabelKey        = "nvidia.com/gpu.deploy.dra-driver"
 	draValidatorDeployLabelKey     = "nvidia.com/gpu.deploy.dra-validator"
 	draDCGMDeployLabelKey          = "nvidia.com/gpu.deploy.dcgm-dra"
 	draDCGMExporterDeployLabelKey  = "nvidia.com/gpu.deploy.dcgm-exporter-dra"
+	gpuConfigManagerDeployLabelKey = "nvidia.com/gpu.deploy.gpu-config-manager"
+	draConfigManagerDeployLabelKey = "nvidia.com/gpu.deploy.gpu-config-manager-dra"
 	gfdDeployLabelKey              = "nvidia.com/gpu.deploy.gpu-feature-discovery"
 	dcgmDeployLabelKey             = "nvidia.com/gpu.deploy.dcgm"
 	dcgmExporterDeployLabelKey     = "nvidia.com/gpu.deploy.dcgm-exporter"
@@ -92,8 +96,7 @@ const (
 )
 
 var (
-	defaultGPUWorkloadConfig = gpuWorkloadConfigContainer
-	podSecurityModes         = []string{"enforce", "audit", "warn"}
+	podSecurityModes = []string{"enforce", "audit", "warn"}
 )
 
 var gpuStateLabels = map[string]map[string]string{
@@ -106,7 +109,8 @@ var gpuStateLabels = map[string]map[string]string{
 		dcgmExporterDeployLabelKey:                   "true",
 		"nvidia.com/gpu.deploy.node-status-exporter": "true",
 		"nvidia.com/gpu.deploy.operator-validator":   "true",
-		"nvidia.com/gpu.deploy.client":               "true",
+		gpuClientDeployLabelKey:                      "true",
+		gpuConfigManagerDeployLabelKey:               "true",
 	},
 	gpuWorkloadConfigVMPassthrough: {
 		"nvidia.com/gpu.deploy.sandbox-device-plugin": "true",
@@ -114,7 +118,7 @@ var gpuStateLabels = map[string]map[string]string{
 		"nvidia.com/gpu.deploy.vfio-manager":          "true",
 		"nvidia.com/gpu.deploy.kata-manager":          "true",
 		"nvidia.com/gpu.deploy.cc-manager":            "true",
-		"nvidia.com/gpu.deploy.client":                "true",
+		gpuClientDeployLabelKey:                       "true",
 	},
 	gpuWorkloadConfigVMVgpu: {
 		"nvidia.com/gpu.deploy.sandbox-device-plugin": "true",
@@ -122,25 +126,25 @@ var gpuStateLabels = map[string]map[string]string{
 		"nvidia.com/gpu.deploy.vgpu-device-manager":   "true",
 		"nvidia.com/gpu.deploy.sandbox-validator":     "true",
 		"nvidia.com/gpu.deploy.cc-manager":            "true",
-		"nvidia.com/gpu.deploy.client":                "true",
+		gpuClientDeployLabelKey:                       "true",
 	},
 }
 
-// gpuClusterStateLabels are the nvidia.com/gpu.deploy.* labels the DRA-based
-// GPUCluster operands gate their nodeSelectors on, analogous to gpuStateLabels for
-// the ClusterPolicy stack.
+// gpuClusterStateLabels controls placement of DRA operands and external GPU clients.
+// Both stacks share the client label so a stack switch preserves driver upgrade pauses.
 var gpuClusterStateLabels = map[string]string{
-	driverDeployLabelKey:          "true",
-	draDriverDeployLabelKey:       "true",
-	draValidatorDeployLabelKey:    "true",
-	draDCGMDeployLabelKey:         "true",
-	draDCGMExporterDeployLabelKey: "true",
+	driverDeployLabelKey:           "true",
+	gpuClientDeployLabelKey:        "true",
+	draDriverDeployLabelKey:        "true",
+	draValidatorDeployLabelKey:     "true",
+	draDCGMDeployLabelKey:          "true",
+	draDCGMExporterDeployLabelKey:  "true",
+	draConfigManagerDeployLabelKey: "true",
 }
 
 // clusterPolicyStateLabelKeys returns every deploy-label key the ClusterPolicy
 // (device-plugin) stack may set on a node. The sandbox device-plugin keys are added
-// explicitly (and the result computed per call) because getEffectiveStateLabels
-// mutates the vm-passthrough map in place; mig-manager is added explicitly because
+// explicitly because the sandbox mode selects either key; mig-manager is added because
 // addGPUStateLabels sets it per MIG capability rather than via the workload-config maps.
 func clusterPolicyStateLabelKeys() map[string]bool {
 	keys := make(map[string]bool)
@@ -384,10 +388,17 @@ func isValidWorkloadConfig(workloadConfig string) bool {
 	return ok
 }
 
+func getDefaultWorkloadConfig(sandboxWorkloads *gpuv1.SandboxWorkloadsSpec) string {
+	if sandboxWorkloads.IsEnabled() && isValidWorkloadConfig(sandboxWorkloads.DefaultWorkload) {
+		return sandboxWorkloads.DefaultWorkload
+	}
+	return gpuWorkloadConfigContainer
+}
+
 // getWorkloadConfig returns the GPU workload configured for the node.
 // If an error occurs when searching for the workload config,
-// return defaultGPUWorkloadConfig.
-func getWorkloadConfig(labels map[string]string, sandboxEnabled bool) (string, error) {
+// return defaultWorkloadConfig.
+func getWorkloadConfig(labels map[string]string, sandboxEnabled bool, defaultWorkloadConfig string) (string, error) {
 	if !sandboxEnabled {
 		return gpuWorkloadConfigContainer, nil
 	}
@@ -395,9 +406,9 @@ func getWorkloadConfig(labels map[string]string, sandboxEnabled bool) (string, e
 		if isValidWorkloadConfig(workloadConfig) {
 			return workloadConfig, nil
 		}
-		return defaultGPUWorkloadConfig, fmt.Errorf("invalid GPU workload config: %v", workloadConfig)
+		return defaultWorkloadConfig, fmt.Errorf("invalid GPU workload config: %v", workloadConfig)
 	}
-	return defaultGPUWorkloadConfig, fmt.Errorf("no GPU workload config found")
+	return defaultWorkloadConfig, fmt.Errorf("no GPU workload config found")
 }
 
 // getEffectiveStateLabels returns the state labels to apply for the given workload config and sandbox mode.
@@ -412,6 +423,9 @@ func getEffectiveStateLabels(config, mode string) map[string]string {
 		return labels
 	}
 
+	// Source adoption and node labeling read these maps concurrently. Keep
+	// sandbox-specific substitutions local to this reconciliation.
+	labels = maps.Clone(labels)
 	// update labels for the sandbox modes for passthrough
 	switch gpuv1.SandboxWorkloadsMode(mode) {
 	case gpuv1.Kata:
@@ -613,7 +627,7 @@ func (n *ClusterPolicyController) getGPUNodeOSInfo() (string, string, error) {
 
 func (n *ClusterPolicyController) setPodSecurityLabelsForNamespace() error {
 	ctx := n.ctx
-	namespaceName := clusterPolicyCtrl.operatorNamespace
+	namespaceName := n.operatorNamespace
 
 	if n.openshift != "" && namespaceName != ocpSuggestedNamespace {
 		// The GPU Operator is not installed in the suggested
@@ -663,7 +677,7 @@ func (n *ClusterPolicyController) setPodSecurityLabelsForNamespace() error {
 
 func (n *ClusterPolicyController) ocpEnsureNamespaceMonitoring() error {
 	ctx := n.ctx
-	namespaceName := clusterPolicyCtrl.operatorNamespace
+	namespaceName := n.operatorNamespace
 
 	if namespaceName != ocpSuggestedNamespace {
 		// The GPU Operator is not installed in the suggested
@@ -746,7 +760,7 @@ func (n *ClusterPolicyController) getRuntime() error {
 	for _, node := range list.Items {
 		rt, err := getRuntimeString(node)
 		if err != nil {
-			n.logger.Info(fmt.Sprintf("Unable to get runtime info for node %s: %v", node.Name, err))
+			n.logger.Info("Unable to get runtime info for node", "node", node.Name, "error", err)
 			continue
 		}
 		runtime = rt
@@ -773,7 +787,7 @@ func (n *ClusterPolicyController) init(ctx context.Context, reconciler *ClusterP
 	n.scheme = reconciler.Scheme
 
 	if len(n.controls) == 0 {
-		clusterPolicyCtrl.operatorNamespace = reconciler.Namespace
+		n.operatorNamespace = reconciler.Namespace
 
 		version, err := OpenshiftVersion(ctx)
 		if err != nil && !apierrors.IsNotFound(err) {
@@ -800,6 +814,9 @@ func (n *ClusterPolicyController) init(ctx context.Context, reconciler *ClusterP
 		addState(n, "/opt/gpu-operator/state-operator-metrics")
 		addState(n, "/opt/gpu-operator/state-driver")
 		addState(n, "/opt/gpu-operator/state-container-toolkit")
+		// The validator's gpu-config step waits for the GPU configuration manager,
+		// so the GPU configuration manager must deploy before the validator.
+		addState(n, "/opt/gpu-operator/state-gpu-config-manager")
 		addState(n, "/opt/gpu-operator/state-operator-validation")
 		addState(n, "/opt/gpu-operator/state-device-plugin")
 		addState(n, "/opt/gpu-operator/state-mps-control-daemon")
@@ -819,20 +836,12 @@ func (n *ClusterPolicyController) init(ctx context.Context, reconciler *ClusterP
 		addState(n, "/opt/gpu-operator/state-cc-manager")
 	}
 
-	if clusterPolicy.Spec.SandboxWorkloads.IsEnabled() {
-		n.sandboxEnabled = true
-		// defaultGPUWorkloadConfig is container, unless
-		// user overrides in ClusterPolicy with a valid GPU
-		// workload configuration
-		defaultWorkload := clusterPolicy.Spec.SandboxWorkloads.DefaultWorkload
-		if isValidWorkloadConfig(defaultWorkload) {
-			n.logger.Info("Default GPU workload is overridden in ClusterPolicy", "DefaultWorkload", defaultWorkload)
-			defaultGPUWorkloadConfig = defaultWorkload
-		}
-	} else {
-		n.sandboxEnabled = false
+	n.sandboxEnabled = clusterPolicy.Spec.SandboxWorkloads.IsEnabled()
+	if n.sandboxEnabled && isValidWorkloadConfig(clusterPolicy.Spec.SandboxWorkloads.DefaultWorkload) {
+		n.logger.Info("Default GPU workload is overridden in ClusterPolicy", "DefaultWorkload", clusterPolicy.Spec.SandboxWorkloads.DefaultWorkload)
 	}
-	n.logger.Info("Sandbox workloads", "Enabled", n.sandboxEnabled, "DefaultWorkload", defaultGPUWorkloadConfig)
+	n.logger.Info("Sandbox workloads", "Enabled", n.sandboxEnabled,
+		"DefaultWorkload", getDefaultWorkloadConfig(&clusterPolicy.Spec.SandboxWorkloads))
 
 	if n.openshift != "" && (n.singleton.Spec.Operator.UseOpenShiftDriverToolkit == nil ||
 		*n.singleton.Spec.Operator.UseOpenShiftDriverToolkit) {
@@ -887,8 +896,7 @@ func (n *ClusterPolicyController) init(ctx context.Context, reconciler *ClusterP
 	if err != nil {
 		return err
 	}
-	n.logger.Info(fmt.Sprintf("Using container runtime: %s", n.runtime.String()))
-
+	n.logger.Info("Using container runtime", "runtime", n.runtime.String())
 	// fetch all kernel versions from the GPU nodes in the cluster
 	if n.singleton.Spec.Driver.IsEnabled() && n.singleton.Spec.Driver.UsePrecompiledDrivers() {
 		kernelVersionMap, err := n.getKernelVersionsMap()
@@ -1040,6 +1048,8 @@ func (n ClusterPolicyController) isStateEnabled(stateName string) bool {
 		return n.sandboxEnabled && clusterPolicySpec.CCManager.IsEnabled() && clusterPolicySpec.SandboxWorkloads.Mode == string(gpuv1.Kata)
 	case "state-sandbox-validation":
 		return n.sandboxEnabled
+	case "state-gpu-config-manager":
+		return clusterPolicySpec.GPUConfigManager.IsEnabled()
 	case "state-operator-validation":
 		return true
 	case "state-operator-metrics":

@@ -21,20 +21,29 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/regclient/regclient/types/ref"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	nvidiav1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1"
 	nvidiav1alpha1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1alpha1"
+	"github.com/NVIDIA/gpu-operator/internal/gpuconfig/decision"
 )
 
 const draManifestDir = "../../manifests/state-dra-driver"
@@ -83,6 +92,71 @@ func draSupportedCatalog() InfoCatalog {
 	return catalog
 }
 
+func TestDRADriverRenderFullImageReference(t *testing.T) {
+	testCases := map[string]string{
+		"tag":         "registry.example.com:5000/nvidia/dra-driver:v0.5.1",
+		"digest":      "registry.example.com/nvidia/dra-driver@sha256:" + strings.Repeat("a", 64),
+		"IPv6 tag":    "[2001:db8::1]:5000/nvidia/dra-driver:v0.5.1",
+		"IPv6 digest": "[2001:db8::1]:5000/nvidia/dra-driver@sha256:" + strings.Repeat("a", 64),
+	}
+	for name, image := range testCases {
+		t.Run(name, func(t *testing.T) {
+			s := newTestDRAState(t)
+			const validatorImage = "[2001:db8::1]:5000/nvidia/gpu-operator-validator:test"
+			_, err := ref.New(image)
+			require.NoError(t, err, "driver fixture must be a valid image reference")
+			_, err = ref.New(validatorImage)
+			require.NoError(t, err, "validator fixture must be a valid image reference")
+			t.Setenv("VALIDATOR_IMAGE", validatorImage)
+			cr := sampleGPUCluster()
+			cr.Spec.DRADriver.Repository = ""
+			cr.Spec.DRADriver.Image = image
+			cr.Spec.DRADriver.Version = ""
+			cr.Spec.DRADriver.ComputeDomains.Enabled = new(true)
+
+			objs, err := s.getManifestObjects(t.Context(), cr, draSupportedCatalog())
+			require.NoError(t, err)
+			ds := findDaemonSet(t, objs)
+			require.NotEmpty(t, ds.Spec.Template.Spec.Containers)
+			for _, container := range ds.Spec.Template.Spec.Containers {
+				assert.Equal(t, image, container.Image)
+			}
+			require.NotEmpty(t, ds.Spec.Template.Spec.InitContainers)
+			assert.Equal(t, validatorImage, ds.Spec.Template.Spec.InitContainers[0].Image)
+			dep := findDeployment(t, objs)
+			require.NotEmpty(t, dep.Spec.Template.Spec.Containers)
+			for _, container := range dep.Spec.Template.Spec.Containers {
+				assert.Equal(t, image, container.Image)
+			}
+		})
+	}
+}
+
+func TestDRADriverRenderRejectsMixedImageFields(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	testCases := map[string]struct {
+		image   string
+		version string
+	}{
+		"tagged image with tag":          {image: "dra-driver:v0.5.1", version: "v0.5.2"},
+		"tagged image with digest":       {image: "dra-driver:v0.5.1", version: digest},
+		"full tagged reference with tag": {image: "registry.example.com/nvidia/dra-driver:v0.5.1", version: "v0.5.2"},
+		"digest reference with digest":   {image: "dra-driver@" + digest, version: digest},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			s := newTestDRAState(t)
+			cr := sampleGPUCluster()
+			cr.Spec.DRADriver.Image = tc.image
+			cr.Spec.DRADriver.Version = tc.version
+
+			objs, err := s.getManifestObjects(t.Context(), cr, draSupportedCatalog())
+			require.ErrorContains(t, err, "repository and version must be empty when image contains a tag or digest")
+			require.Empty(t, objs)
+		})
+	}
+}
+
 func TestDRADriverRenderGPUsCut(t *testing.T) {
 	s := newTestDRAState(t)
 
@@ -97,7 +171,7 @@ func TestDRADriverRenderGPUsCut(t *testing.T) {
 	assert.Equal(t, 1, kinds["ServiceAccount"])
 	assert.Equal(t, 1, kinds["ClusterRole"])
 	assert.Equal(t, 1, kinds["ClusterRoleBinding"])
-	assert.Equal(t, 3, kinds["DeviceClass"], "expected gpu.nvidia.com, mig.nvidia.com and vfio.gpu.nvidia.com")
+	assert.Equal(t, 4, kinds["DeviceClass"], "expected gpu.nvidia.com, mig.nvidia.com, vfio.gpu.nvidia.com and admin.gpu.nvidia.com")
 	assert.Equal(t, 1, kinds["DaemonSet"])
 
 	// DeviceClass apiVersion is injected from discovery, not hardcoded.
@@ -110,9 +184,9 @@ func TestDRADriverRenderGPUsCut(t *testing.T) {
 	ds := findDaemonSet(t, objs)
 	podSpec := ds.Spec.Template.Spec
 
-	// Init container is the DRA validator, privileged, with the verified mount plan
-	// and no /driver-root symlink machinery.
-	require.Len(t, podSpec.InitContainers, 1)
+	// First init container is the DRA validator, privileged, with the verified mount
+	// plan and no /driver-root symlink machinery; the gpu-config init container follows.
+	require.Len(t, podSpec.InitContainers, 2)
 	initCtr := podSpec.InitContainers[0]
 	assert.Equal(t, "driver-validation", initCtr.Name)
 	assert.Equal(t, "nvcr.io/nvidia/gpu-operator-validator:test", initCtr.Image)
@@ -203,7 +277,7 @@ func TestDRADriverMPSImagePullSecrets(t *testing.T) {
 			require.NoError(t, err)
 			ds := findDaemonSet(t, objs)
 			podSpec := ds.Spec.Template.Spec
-			env := envMap(containerByName(t, ds, "gpus").Env)
+			env := envMap(containerByName(t, ds, draGPUContainerName).Env)
 			value, found := env["IMAGE_PULL_SECRETS"]
 			require.Equal(t, len(tc.secrets) > 0, found)
 			require.Equal(t, tc.value, value)
@@ -331,6 +405,132 @@ func TestDRADriverHealthcheckDisabled(t *testing.T) {
 	assert.Nil(t, gpus.LivenessProbe)
 }
 
+func TestDRADriverHealthcheckPortCollision(t *testing.T) {
+	for name, tc := range map[string]struct {
+		computeDomainsEnabled bool
+		gpus                  *nvidiav1alpha1.DRADriverHealthcheckSpec
+		computeDomains        *nvidiav1alpha1.DRADriverHealthcheckSpec
+		wantErr               string
+	}{
+		"same explicit port": {
+			computeDomainsEnabled: true,
+			gpus:                  &nvidiav1alpha1.DRADriverHealthcheckSpec{Port: new(int32(52000))},
+			computeDomains:        &nvidiav1alpha1.DRADriverHealthcheckSpec{Port: new(int32(52000))},
+			wantErr:               "both resolve to 52000",
+		},
+		// Only one field is set, yet it collides with the other container's default;
+		// this is why the check runs on resolved ports rather than the raw spec.
+		"gpus set to the computeDomains default": {
+			computeDomainsEnabled: true,
+			gpus:                  &nvidiav1alpha1.DRADriverHealthcheckSpec{Port: new(int32(51515))},
+			wantErr:               "both resolve to 51515",
+		},
+		"computeDomains set to the gpus default": {
+			computeDomainsEnabled: true,
+			computeDomains:        &nvidiav1alpha1.DRADriverHealthcheckSpec{Port: new(int32(51516))},
+			wantErr:               "both resolve to 51516",
+		},
+		"different ports": {
+			computeDomainsEnabled: true,
+			gpus:                  &nvidiav1alpha1.DRADriverHealthcheckSpec{Port: new(int32(52000))},
+			computeDomains:        &nvidiav1alpha1.DRADriverHealthcheckSpec{Port: new(int32(52001))},
+		},
+		"defaults do not collide": {
+			computeDomainsEnabled: true,
+		},
+		"computeDomains disabled ignores collision": {
+			gpus:           &nvidiav1alpha1.DRADriverHealthcheckSpec{Port: new(int32(52000))},
+			computeDomains: &nvidiav1alpha1.DRADriverHealthcheckSpec{Port: new(int32(52000))},
+		},
+		"both health services disabled": {
+			computeDomainsEnabled: true,
+			gpus:                  &nvidiav1alpha1.DRADriverHealthcheckSpec{Enabled: new(false)},
+			computeDomains:        &nvidiav1alpha1.DRADriverHealthcheckSpec{Enabled: new(false)},
+		},
+		// The enabled side deliberately uses the disabled side's default port: it must
+		// pass because a disabled service never binds.
+		"one health service disabled": {
+			computeDomainsEnabled: true,
+			gpus:                  &nvidiav1alpha1.DRADriverHealthcheckSpec{Enabled: new(false)},
+			computeDomains:        &nvidiav1alpha1.DRADriverHealthcheckSpec{Port: new(int32(51516))},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestDRAState(t)
+			cr := sampleGPUCluster()
+			cr.Spec.DRADriver.ComputeDomains.Enabled = new(tc.computeDomainsEnabled)
+			cr.Spec.DRADriver.GPUs.KubeletPlugin.Healthcheck = tc.gpus
+			cr.Spec.DRADriver.ComputeDomains.KubeletPlugin.Healthcheck = tc.computeDomains
+
+			objs, err := s.getManifestObjects(context.Background(), cr, draSupportedCatalog())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.ErrorContains(t, err, "spec.draDriver.gpus.kubeletPlugin.healthcheck.port")
+				assert.ErrorContains(t, err, "spec.draDriver.computeDomains.kubeletPlugin.healthcheck.port")
+				assert.Nil(t, objs)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotEmpty(t, objs)
+		})
+	}
+}
+
+func TestDRADriverKubeletPluginReservedEnv(t *testing.T) {
+	for name, tc := range map[string]struct {
+		computeDomainsEnabled bool
+		gpusEnv               []nvidiav1.EnvVar
+		computeDomainsEnv     []nvidiav1.EnvVar
+		wantErr               []string
+	}{
+		"gpus overrides HEALTHCHECK_PORT": {
+			gpusEnv: []nvidiav1.EnvVar{{Name: "HEALTHCHECK_PORT", Value: "51515"}},
+			wantErr: []string{"spec.draDriver.gpus.kubeletPlugin.env", "HEALTHCHECK_PORT"},
+		},
+		// The typed ports stay at their distinct defaults, so validateHealthcheckPorts
+		// passes, yet the env entry moves gpus onto the computeDomains port.
+		"gpus overrides HEALTHCHECK_PORT onto the computeDomains port": {
+			computeDomainsEnabled: true,
+			gpusEnv:               []nvidiav1.EnvVar{{Name: "HEALTHCHECK_PORT", Value: "51515"}},
+			wantErr:               []string{"spec.draDriver.gpus.kubeletPlugin.env", "HEALTHCHECK_PORT"},
+		},
+		"computeDomains overrides HEALTHCHECK_PORT": {
+			computeDomainsEnabled: true,
+			computeDomainsEnv:     []nvidiav1.EnvVar{{Name: "HEALTHCHECK_PORT", Value: "51516"}},
+			wantErr:               []string{"spec.draDriver.computeDomains.kubeletPlugin.env", "HEALTHCHECK_PORT"},
+		},
+		// The second container is not rendered, so its env is never applied.
+		"computeDomains env ignored when disabled": {
+			computeDomainsEnv: []nvidiav1.EnvVar{{Name: "HEALTHCHECK_PORT", Value: "51516"}},
+		},
+		"unrelated env is allowed": {
+			computeDomainsEnabled: true,
+			gpusEnv:               []nvidiav1.EnvVar{{Name: "LOG_VERBOSITY", Value: "6"}},
+			computeDomainsEnv:     []nvidiav1.EnvVar{{Name: "ALT_PROC_DEVICES_PATH", Value: "/host/proc-devices"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestDRAState(t)
+			cr := sampleGPUCluster()
+			cr.Spec.DRADriver.ComputeDomains.Enabled = new(tc.computeDomainsEnabled)
+			cr.Spec.DRADriver.GPUs.KubeletPlugin.Env = tc.gpusEnv
+			cr.Spec.DRADriver.ComputeDomains.KubeletPlugin.Env = tc.computeDomainsEnv
+
+			objs, err := s.getManifestObjects(context.Background(), cr, draSupportedCatalog())
+			if len(tc.wantErr) > 0 {
+				require.Error(t, err)
+				for _, want := range tc.wantErr {
+					assert.ErrorContains(t, err, want)
+				}
+				assert.Nil(t, objs)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotEmpty(t, objs)
+		})
+	}
+}
+
 func TestDRADriverRenderDRAUnsupported(t *testing.T) {
 	s := newTestDRAState(t)
 
@@ -339,6 +539,55 @@ func TestDRADriverRenderDRAUnsupported(t *testing.T) {
 
 	_, err := s.getManifestObjects(context.Background(), sampleGPUCluster(), catalog)
 	require.Error(t, err, "rendering must fail when the resource.k8s.io DeviceClass API is absent")
+}
+
+func TestDRADriverDeviceClassExtendedResourceName(t *testing.T) {
+	for name, tc := range map[string]struct {
+		version  string
+		expected map[string]string
+	}{
+		"v1 maps nvidia.com/gpu to the full-GPU class only": {
+			version:  "v1",
+			expected: map[string]string{"gpu.nvidia.com": "nvidia.com/gpu"},
+		},
+		"v1beta2 omits the mapping": {
+			version:  "v1beta2",
+			expected: map[string]string{},
+		},
+		"v1beta1 omits the mapping": {
+			version:  "v1beta1",
+			expected: map[string]string{},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestDRAState(t)
+			catalog := NewInfoCatalog()
+			catalog.Add(InfoTypeClusterInfo, testClusterInfo{
+				draSupported:   true,
+				draResourceGVR: schema.GroupVersionResource{Group: "resource.k8s.io", Version: tc.version, Resource: "deviceclasses"},
+			})
+
+			objs, err := s.getManifestObjects(context.Background(), sampleGPUCluster(), catalog)
+			require.NoError(t, err)
+
+			var deviceClasses []string
+			extendedResourceNames := map[string]string{}
+			for _, o := range objs {
+				if o.GetKind() != "DeviceClass" {
+					continue
+				}
+				deviceClasses = append(deviceClasses, o.GetName())
+				require.Equal(t, "resource.k8s.io/"+tc.version, o.GetAPIVersion())
+				extendedResourceName, found, err := unstructured.NestedString(o.Object, "spec", "extendedResourceName")
+				require.NoError(t, err)
+				if found {
+					extendedResourceNames[o.GetName()] = extendedResourceName
+				}
+			}
+			require.Contains(t, deviceClasses, "gpu.nvidia.com")
+			require.Equal(t, tc.expected, extendedResourceNames)
+		})
+	}
 }
 
 func findDaemonSet(t *testing.T, objs []*unstructured.Unstructured) *appsv1.DaemonSet {
@@ -427,8 +676,8 @@ func TestDRADriverRenderComputeDomains(t *testing.T) {
 		kinds[o.GetKind()]++
 		names[o.GetKind()+"/"+o.GetName()] = true
 	}
-	// gpu + mig + vfio + compute-domain-daemon + compute-domain-default-channel
-	assert.Equal(t, 5, kinds["DeviceClass"])
+	// gpu + mig + vfio + admin + compute-domain-daemon + both channel classes
+	assert.Equal(t, 7, kinds["DeviceClass"])
 	assert.True(t, names["DeviceClass/compute-domain-daemon.nvidia.com"])
 	assert.True(t, names["DeviceClass/compute-domain-default-channel.nvidia.com"])
 	// compute-domain controller Deployment + its SA/RBAC and the daemon SA/RBAC
@@ -450,6 +699,233 @@ func TestDRADriverRenderComputeDomains(t *testing.T) {
 	assert.ElementsMatch(t, []string{"gpus", "compute-domains"}, cnames)
 }
 
+func TestDRADriverComputeDomainDaemonImagePullSecrets(t *testing.T) {
+	for name, tc := range map[string]struct {
+		secrets []string
+		value   string
+	}{
+		"unset":    {},
+		"empty":    {secrets: []string{}},
+		"single":   {secrets: []string{"registry-secret"}, value: "registry-secret"},
+		"multiple": {secrets: []string{"registry-secret", "other-secret"}, value: "registry-secret,other-secret"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestDRAState(t)
+			cr := sampleGPUCluster()
+			cr.Spec.DRADriver.ComputeDomains.Enabled = new(true)
+			cr.Spec.DRADriver.ImagePullSecrets = tc.secrets
+			objs, err := s.getManifestObjects(context.Background(), cr, draSupportedCatalog())
+			require.NoError(t, err)
+			dep := findDeployment(t, objs)
+			env := envMap(dep.Spec.Template.Spec.Containers[0].Env)
+			// The controller renders the ComputeDomain daemon DaemonSets itself, so it
+			// needs the secret names to set on those pods.
+			value, found := env["CD_DAEMON_IMAGE_PULL_SECRET_NAMES"]
+			require.Equal(t, len(tc.secrets) > 0, found)
+			require.Equal(t, tc.value, value)
+		})
+	}
+}
+
+func TestDRADriverSecondSyncSkipsUnchangedObjects(t *testing.T) {
+	scheme := driverTestScheme(t)
+	require.NoError(t, admissionv1.AddToScheme(scheme))
+	require.NoError(t, resourcev1.AddToScheme(scheme))
+	cluster := sampleGPUCluster()
+	cluster.UID = "cluster-uid"
+	cluster.Spec.DRADriver.ComputeDomains.Enabled = new(true)
+
+	// Only these kinds skip an unchanged object; the other kinds are still updated on
+	// every sync, so their writes are not counted.
+	countedKinds := map[string]bool{
+		"Role": true, "RoleBinding": true, "ClusterRole": true, "ClusterRoleBinding": true,
+		"ConfigMap": true, "RuntimeClass": true, "ServiceAccount": true, "DeviceClass": true,
+		"DaemonSet": true,
+	}
+	var writes []string
+	recordWrite := func(verb string, object client.Object) {
+		if kind := object.GetObjectKind().GroupVersionKind().Kind; countedKinds[kind] {
+			writes = append(writes, verb+" "+kind+"/"+object.GetName())
+		}
+	}
+	fakeClient := newDriverClientWithInterceptors(scheme, interceptor.Funcs{
+		Create: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+			recordWrite("create", object)
+			return wrappedClient.Create(ctx, object, opts...)
+		},
+		Update: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+			recordWrite("update", object)
+			return wrappedClient.Update(ctx, object, opts...)
+		},
+		Patch: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			recordWrite("patch", object)
+			return wrappedClient.Patch(ctx, object, patch, opts...)
+		},
+		Delete: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+			recordWrite("delete", object)
+			return wrappedClient.Delete(ctx, object, opts...)
+		},
+	}, cluster, newGPUNode("node", ""))
+	state := newTestDRAState(t)
+	state.client = fakeClient
+	state.scheme = scheme
+
+	_, err := state.Sync(t.Context(), cluster, draSupportedCatalog())
+	require.NoError(t, err)
+	require.NotEmpty(t, writes, "the first sync creates the counted objects")
+
+	writes = nil
+	_, err = state.Sync(t.Context(), cluster, draSupportedCatalog())
+	require.NoError(t, err)
+	assert.Empty(t, writes, "the second sync must not write objects that did not change")
+}
+
+func TestGPUClusterSecondSyncUpdatesUnconditionalKinds(t *testing.T) {
+	scheme := driverTestScheme(t)
+	require.NoError(t, admissionv1.AddToScheme(scheme))
+	require.NoError(t, resourcev1.AddToScheme(scheme))
+	cluster := sampleGPUCluster()
+	cluster.UID = "cluster-uid"
+	cluster.Spec.DRADriver.ComputeDomains.Enabled = new(true)
+	cluster.Spec.DCGMExporter = &nvidiav1.DCGMExporterSpec{}
+
+	createAttempts := map[string]int{}
+	updates := map[string]int{}
+	fakeClient := newDriverClientWithInterceptors(scheme, interceptor.Funcs{
+		Create: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+			kind := object.GetObjectKind().GroupVersionKind().Kind
+			createAttempts[kind+"/"+object.GetName()]++
+			return wrappedClient.Create(ctx, object, opts...)
+		},
+		Update: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+			kind := object.GetObjectKind().GroupVersionKind().Kind
+			updates[kind+"/"+object.GetName()]++
+			return wrappedClient.Update(ctx, object, opts...)
+		},
+	}, cluster, newGPUNode("node", ""))
+	driver := newTestDRAState(t)
+	driver.client, driver.scheme = fakeClient, scheme
+	exporter := newTestDCGMExporterState(t, false)
+	exporter.client, exporter.scheme = fakeClient, scheme
+
+	catalog := draSupportedCatalog()
+	for range 2 {
+		clear(createAttempts)
+		clear(updates)
+		_, err := driver.Sync(t.Context(), cluster, catalog)
+		require.NoError(t, err)
+		_, err = exporter.Sync(t.Context(), cluster, catalog)
+		require.NoError(t, err)
+	}
+
+	for _, object := range []string{
+		"Deployment/nvidia-dra-driver-controller",
+		"ValidatingAdmissionPolicy/resourceslices-policy-nvidia-dra-driver",
+		"ValidatingAdmissionPolicyBinding/resourceslices-policy-nvidia-dra-driver",
+		"Service/nvidia-dcgm-exporter-dra",
+	} {
+		assert.Zero(t, createAttempts[object], "create attempts for %s on the second sync", object)
+		assert.Equal(t, 1, updates[object], "updates to %s on the second sync", object)
+	}
+}
+
+// The API server rejects a change to the spec of a ResourceClaimTemplate, so an
+// upgrade must recreate a template whose spec changed.
+func TestGPUClusterSyncRecreatesChangedClaimTemplates(t *testing.T) {
+	scheme := driverTestScheme(t)
+	require.NoError(t, resourcev1.AddToScheme(scheme))
+	cluster := sampleGPUCluster()
+	cluster.UID = "cluster-uid"
+	cluster.Spec.DCGM = &nvidiav1.DCGMSpec{Enabled: new(true)}
+	cluster.Spec.DCGMExporter = &nvidiav1.DCGMExporterSpec{}
+
+	earlierTemplate := func(name, request string, mode resourcev1.DeviceAllocationMode, count int64) *resourcev1.ResourceClaimTemplate {
+		return &resourcev1.ResourceClaimTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test-operator"},
+			Spec: resourcev1.ResourceClaimTemplateSpec{Spec: resourcev1.ResourceClaimSpec{
+				Devices: resourcev1.DeviceClaim{Requests: []resourcev1.DeviceRequest{{
+					Name: request,
+					Exactly: &resourcev1.ExactDeviceRequest{
+						DeviceClassName: "gpu.nvidia.com",
+						AllocationMode:  mode,
+						Count:           count,
+						AdminAccess:     new(true),
+					},
+				}}},
+			}},
+		}
+	}
+
+	rejectSpecChange := interceptor.Funcs{
+		Update: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+			if object.GetObjectKind().GroupVersionKind().Kind != "ResourceClaimTemplate" {
+				return wrappedClient.Update(ctx, object, opts...)
+			}
+			current := &resourcev1.ResourceClaimTemplate{}
+			if err := wrappedClient.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+				return err
+			}
+			desiredObj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(object)
+			if err != nil {
+				return err
+			}
+			desired := &resourcev1.ResourceClaimTemplate{}
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(desiredObj, desired); err != nil {
+				return err
+			}
+			if !equality.Semantic.DeepEqual(current.Spec, desired.Spec) {
+				return apierrors.NewInvalid(schema.GroupKind{Group: resourcev1.GroupName, Kind: "ResourceClaimTemplate"},
+					object.GetName(), field.ErrorList{field.Invalid(field.NewPath("spec"), desired.Spec, "field is immutable")})
+			}
+			return wrappedClient.Update(ctx, object, opts...)
+		},
+	}
+
+	tests := map[string]struct {
+		newState func(t *testing.T) *configurableState
+		earlier  *resourcev1.ResourceClaimTemplate
+	}{
+		"dcgm": {
+			newState: newTestDCGMState,
+			earlier:  earlierTemplate("nvidia-dcgm-admin", "admin-gpus", resourcev1.DeviceAllocationModeAll, 0),
+		},
+		"dcgm-exporter": {
+			newState: func(t *testing.T) *configurableState { return newTestDCGMExporterState(t, false) },
+			earlier:  earlierTemplate("nvidia-dcgm-exporter-admin", "admin-gpus", resourcev1.DeviceAllocationModeAll, 0),
+		},
+		"dra-validation": {
+			newState: newTestDRAValidationState,
+			earlier:  earlierTemplate("nvidia-dra-validator-gpu", "validation-gpu", resourcev1.DeviceAllocationModeExactCount, 1),
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			deletes := 0
+			funcs := rejectSpecChange
+			funcs.Delete = func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+				if object.GetObjectKind().GroupVersionKind().Kind == "ResourceClaimTemplate" {
+					deletes++
+				}
+				return wrappedClient.Delete(ctx, object, opts...)
+			}
+			fakeClient := newDriverClientWithInterceptors(scheme, funcs, cluster.DeepCopy(), newGPUNode("node", ""), tc.earlier)
+			s := tc.newState(t)
+			s.client, s.scheme = fakeClient, scheme
+
+			for range 2 {
+				_, err := s.Sync(t.Context(), cluster, draSupportedCatalog())
+				require.NoError(t, err)
+			}
+			assert.Equal(t, 1, deletes, "only the first sync recreates the template")
+
+			template := &resourcev1.ResourceClaimTemplate{}
+			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(tc.earlier), template))
+			require.Len(t, template.Spec.Spec.Devices.Requests, 1)
+			assert.Equal(t, "admin.gpu.nvidia.com", template.Spec.Spec.Devices.Requests[0].Exactly.DeviceClassName)
+		})
+	}
+}
+
 func TestDRADriverComputeDomainsContainerAndController(t *testing.T) {
 	s := newTestDRAState(t)
 	cr := sampleGPUCluster()
@@ -459,7 +935,7 @@ func TestDRADriverComputeDomainsContainerAndController(t *testing.T) {
 	require.NoError(t, err)
 
 	ds := findDaemonSet(t, objs)
-	cd := containerByName(t, ds, "compute-domains")
+	cd := containerByName(t, ds, draComputeDomainPluginContainerName)
 	assert.Equal(t, "nvcr.io/nvidia/k8s-dra-driver-gpu:v0.1.0", cd.Image)
 	args := strings.Join(cd.Args, "\n")
 	assert.Contains(t, args, "source /run/nvidia/validations/driver-ready")
@@ -467,11 +943,12 @@ func TestDRADriverComputeDomainsContainerAndController(t *testing.T) {
 	assert.Equal(t, "51515", envMap(cd.Env)["HEALTHCHECK_PORT"])
 
 	dep := findDeployment(t, objs)
+	assert.Equal(t, appsv1.RecreateDeploymentStrategyType, dep.Spec.Strategy.Type)
 	depCtr := dep.Spec.Template.Spec.Containers[0]
 	assert.Equal(t, "nvcr.io/nvidia/k8s-dra-driver-gpu:v0.1.0", depCtr.Image)
 	assert.Equal(t, "nvidia-dra-driver-controller", dep.Spec.Template.Spec.ServiceAccountName)
 	depEnv := envMap(depCtr.Env)
-	assert.Equal(t, "false", depEnv["LEADER_ELECTION_ENABLED"])
+	assert.Equal(t, "true", depEnv["LEADER_ELECTION_ENABLED"])
 	assert.Equal(t, "test-operator", depEnv["LEADER_ELECTION_LEASE_LOCK_NAMESPACE"])
 }
 
@@ -570,9 +1047,89 @@ func TestDRADriverKubeletPluginScheduling(t *testing.T) {
 	// priorityClassName and tolerations come from the shared daemonsets spec.
 	assert.Equal(t, "ds-priority", ds.Spec.Template.Spec.PriorityClassName)
 	assert.Subset(t, tolKeys(ds.Spec.Template.Spec.Tolerations), []string{"ds-tol"})
-	// The kubelet-plugin gates only on the deploy label: the node-labeling controller
-	// (and k8s-driver-manager) control it so the plugin drains last, after every
-	// claim-holding pod; the mode label must not unschedule it directly.
+	// The deploy label lets k8s-driver-manager drain the plugin during a driver reload.
 	assert.Equal(t, "true", ds.Spec.Template.Spec.NodeSelector["nvidia.com/gpu.deploy.dra-driver"])
 	assert.NotContains(t, ds.Spec.Template.Spec.NodeSelector, "nvidia.com/gpu-operator.resource-allocation.mode")
+}
+
+func TestDRADriverGPUConfigGate(t *testing.T) {
+	timeout := []nvidiav1.EnvVar{{Name: "GPU_CONFIG_NO_MODULE_TIMEOUT", Value: "10m"}}
+	defaultEnv := map[string]string{"COMPONENT": "gpu-config", "GPU_CONFIG_STACK": string(decision.DRAStack)}
+	withTimeout := map[string]string{
+		"COMPONENT":                    "gpu-config",
+		"GPU_CONFIG_STACK":             string(decision.DRAStack),
+		"GPU_CONFIG_NO_MODULE_TIMEOUT": "10m",
+	}
+	cases := map[string]struct {
+		spec    *nvidiav1.GPUConfigManagerSpec
+		wantEnv map[string]string
+		wantLen int
+	}{
+		"manager unset":   {wantEnv: defaultEnv, wantLen: 4},
+		"manager enabled": {spec: &nvidiav1.GPUConfigManagerSpec{Enabled: new(true)}, wantEnv: defaultEnv, wantLen: 4},
+		"manager enabled with env": {
+			spec:    &nvidiav1.GPUConfigManagerSpec{Enabled: new(true), Env: timeout},
+			wantEnv: withTimeout,
+			wantLen: 5,
+		},
+		"manager disabled with env": {
+			spec:    &nvidiav1.GPUConfigManagerSpec{Enabled: new(false), Env: timeout},
+			wantEnv: withTimeout,
+			wantLen: 5,
+		},
+		"env replaces manifest entries and repeated names": {
+			spec: &nvidiav1.GPUConfigManagerSpec{Env: []nvidiav1.EnvVar{
+				{Name: "GPU_CONFIG_STACK", Value: "custom"},
+				{Name: "NODE_NAME", Value: "node-1"},
+				{Name: "GPU_CONFIG_NO_MODULE_TIMEOUT", Value: "5m"},
+				{Name: "GPU_CONFIG_NO_MODULE_TIMEOUT", Value: "10m"},
+			}},
+			wantEnv: map[string]string{
+				"COMPONENT":                    "gpu-config",
+				"GPU_CONFIG_STACK":             "custom",
+				"NODE_NAME":                    "node-1",
+				"GPU_CONFIG_NO_MODULE_TIMEOUT": "10m",
+			},
+			wantLen: 5,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := newTestDRAState(t)
+			cr := sampleGPUCluster()
+			cr.Spec.GPUConfigManager = tc.spec
+			objs, err := s.getManifestObjects(context.Background(), cr, draSupportedCatalog())
+			require.NoError(t, err)
+			ds := findDaemonSet(t, objs)
+			// The GPU configuration manager finds the gpu-config init container's pods by this name.
+			require.Equal(t, decision.DRAKubeletPluginDaemonSet, ds.Name)
+
+			inits := ds.Spec.Template.Spec.InitContainers
+			require.Len(t, inits, 2)
+			require.Equal(t, "driver-validation", inits[0].Name)
+			gate := inits[1]
+			require.Equal(t, decision.GateContainer, gate.Name)
+			require.Equal(t, "nvcr.io/nvidia/gpu-operator-validator:test", gate.Image)
+			require.Len(t, gate.Env, tc.wantLen)
+			env := envMap(gate.Env)
+			require.Len(t, env, tc.wantLen, "env names must be unique")
+			for _, e := range gate.Env {
+				want, ok := tc.wantEnv[e.Name]
+				if !ok {
+					continue
+				}
+				require.Equal(t, want, e.Value, e.Name)
+				require.Nil(t, e.ValueFrom, e.Name)
+			}
+			for k := range tc.wantEnv {
+				require.Contains(t, env, k)
+			}
+			require.NotContains(t, envMap(inits[0].Env), "GPU_CONFIG_NO_MODULE_TIMEOUT")
+			require.NotNil(t, gate.SecurityContext.RunAsUser)
+			require.Equal(t, int64(0), *gate.SecurityContext.RunAsUser)
+			require.Len(t, gate.VolumeMounts, 1)
+			require.Equal(t, "validations", gate.VolumeMounts[0].Name)
+			require.False(t, gate.VolumeMounts[0].ReadOnly)
+		})
+	}
 }

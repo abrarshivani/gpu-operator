@@ -84,8 +84,29 @@ operator:
   #version: ""
   imagePullPolicy: IfNotPresent
   imagePullSecrets: []
-  # leaderElection:
-  #   renewDeadline: 60s
+  replicaCount: 1
+  leaderElection:
+    # renewDeadline: 60s
+    warmup: false
+  # Default GPU allocation stack for GPU nodes that need a selection.
+  #
+  # Supported values
+  #   null           Use the installed stack. If both ClusterPolicy and
+  #                  GPUCluster exist, use device-plugin.
+  #   device-plugin  Use the device plugin stack configured by ClusterPolicy.
+  #   dra            Use the DRA stack configured by GPUCluster.
+  #
+  # The nvidia.com/gpu.deploy.mode node label takes precedence, followed by
+  # the node's recorded selection while its resource is active. To switch
+  # an existing node, set its mode label to device-plugin or dra.
+  # Setting nvidia.com/gpu.deploy.operands=false clears the recorded selection.
+  # When operands are re-enabled, the node uses its mode or the current default.
+  # Nodes using an explicit default wait for the corresponding resource.
+  #
+  # On the first upgrade with per-node GPU allocator selection, leave this null so the
+  # operator records the stack already in use. Set an explicit default after
+  # the existing ClusterPolicy or GPUCluster reports NodeSelectionInitialized=True.
+  defaultGPUAllocationStack: null
   env: []
   priorityClassName: system-node-critical
   runtimeClass: nvidia
@@ -96,6 +117,8 @@ operator:
   cleanupCRD: false
   # upgrade CRD on chart upgrade, requires --disable-openapi-validation flag
   # to be passed during helm upgrade.
+  # The hook upgrades external DRA CRDs only when gpuCluster.deployCR=true.
+  # When managing GPUCluster outside Helm, apply the DRA CRDs separately.
   upgradeCRD: true
   tolerations:
   - key: "node-role.kubernetes.io/control-plane"
@@ -113,6 +136,12 @@ operator:
               - key: "node-role.kubernetes.io/control-plane"
                 operator: In
                 values: [""]
+  podAntiAffinity:
+    enabled: true
+  # Created when operator.replicaCount > 1.
+  # If only one node can run operator pods, this budget can block draining that node.
+  # Set operator.replicaCount to 1 or disable this podDisruptionBudget to allow draining.
+  podDisruptionBudget: {}
   logging:
     # Zap time encoding (one of 'epoch', 'millis', 'nano', 'iso8601', 'rfc3339' or 'rfc3339nano')
     timeEncoding: epoch
@@ -181,7 +210,7 @@ driver:
   usePrecompiled: false
   repository: nvcr.io/nvidia
   image: driver
-  version: "595.91.07"
+  version: "620.70.06"
   imagePullPolicy: IfNotPresent
   imagePullSecrets: []
   startupProbe:
@@ -328,10 +357,11 @@ dcgm:
 
 dcgmExporter:
   enabled: true
+  # Annotations for DCGM Exporter pods.
   annotations: {}
   repository: nvcr.io/nvidia/k8s
   image: dcgm-exporter
-  version: 4.7.0-4.9.0-distroless
+  version: 4.9.0
   imagePullPolicy: IfNotPresent
   env: []
   resources: {}
@@ -352,6 +382,8 @@ dcgmExporter:
   #   - "^app$"
   #   - "^kueue\\.x-k8s\\.io/.*$"
   service:
+    # Annotations for the DCGM Exporter Service.
+    annotations: {}
     internalTrafficPolicy: Cluster
   serviceMonitor:
     enabled: true
@@ -596,6 +628,21 @@ ccManager:
   resources: {}
   hostNetwork: false
 
+# GPU configuration manager: sets GPU power limit, locked clocks, ECC mode etc. on each node and
+# reapplies them after every driver load. Runs the validator image.
+gpuConfigManager:
+  enabled: false
+  config:
+    # Name of the ConfigMap (key config.yaml) with the GPU settings for all
+    # nodes. A gpu-config-node-<node name> or gpu-config-pool-<pool name>
+    # ConfigMap takes precedence for that node.
+    name: gpu-config
+  resources: {}
+  # The pool name is the value of the node label nvidia.com/gpu-config.pool.
+  # Set POOL_LABEL_KEY to use another node label, such as karpenter.sh/nodepool.
+  env: []
+  hostNetwork: false
+
 # The ClusterPolicy CR stores the desired state of the GPU
 # enablement stack based on the Kubernetes Device Plugin framework.
 clusterPolicy:
@@ -605,9 +652,9 @@ clusterPolicy:
 # enablement stack based on Dynamic Resource Allocation (DRA).
 # This is an experimental feature and is disabled by default.
 #
-# To enable the GPUCluster (DRA) enablement stack, set
-# gpuCluster.deployCR=true and clusterPolicy.deployCR=false
-# It is an invalid configuration for both CRs to exist.
+# For DRA-only clusters, set gpuCluster.deployCR=true and clusterPolicy.deployCR=false.
+# To run device-plugin and DRA nodes in the same cluster, create ClusterPolicy first.
+# If the operator manages the driver, set driver.nvidiaDriverCRD.enabled=true.
 gpuCluster:
   deployCR: false
 
@@ -615,17 +662,21 @@ gpuCluster:
 # is managed by the GPUCluster CR (rendered only when
 # gpuCluster.deployCR=true).
 draDriver:
-  repository: nvcr.io/nvidia
+  # During v0.6.0 development, GPUCluster upgrades using chart defaults pull
+  # the image from this staging registry. Allow it or mirror the matching build.
+  repository: us-central1-docker.pkg.dev/k8s-staging-images/dra-driver-nvidia
   image: dra-driver-nvidia-gpu
-  version: v0.5.1
+  version: v0.6.0-dev-67290d61
   imagePullPolicy: IfNotPresent
   imagePullSecrets: []
   # featureGates toggles DRA driver feature gates; rendered as FEATURE_GATES.
+  # Enable the specific gates you need. The driver validates their dependencies
+  # at startup. A GPU kubeletPlugin.env FEATURE_GATES override must be literal.
   # e.g. featureGates: {MPSSupport: true, NVMLDeviceHealthCheck: true}
   featureGates: {}
-  # gpus configures the gpu.nvidia.com / mig.nvidia.com / vfio.gpu.nvidia.com
-  # capability (the gpus container of the kubelet-plugin DaemonSet). It is
-  # always deployed.
+  # gpus configures the gpu.nvidia.com / mig.nvidia.com / vfio.gpu.nvidia.com /
+  # admin.gpu.nvidia.com capability (the gpus container of the kubelet-plugin
+  # DaemonSet). It is always deployed.
   gpus:
     # kubeletPlugin overrides env/resources for the gpus container.
     # Scheduling is opinionated and not configurable here. All fields are optional:
@@ -638,6 +689,23 @@ draDriver:
   # container.
   computeDomains:
     enabled: true
+    # To enable alpha static IMEX, set IMEX_DAEMON_LIFECYCLE=static in
+    # controller.env, enable ComputeDomainDaemonSet and
+    # ComputeDomainChannelReservations above, and create
+    # ComputeDomainDaemonSet/default separately.
+    # Channel reservations require the Kubernetes DRAConsumableCapacity feature
+    # gate on the API server and scheduler.
+    # Use draDriver.featureGates for shared settings. Per-operand FEATURE_GATES
+    # overrides must be literal and replace the shared settings for that operand.
+    # Both operands must agree on ComputeDomainChannelReservations and the plugin
+    # must support clique status when the controller publishes it.
+    # Use literal values for IMEX_DAEMON_LIFECYCLE, IMEX_MODE, and IMEX_ISOLATION.
+    # Before changing lifecycle or disabling channel reservations, drain the
+    # affected workloads and remove their ComputeDomains and shared-channel claims.
+    # To tear down static IMEX, drain its workloads and claims, delete
+    # ComputeDomainDaemonSet/default, and wait for the DRA controller to finish.
+    # Helm uninstall leaves this configuration in place. If cleanup is pending,
+    # reinstall the DRA controller to complete it.
     # controller overrides env/resources for the compute-domain controller Deployment.
     # Scheduling is opinionated and not configurable here. All fields are optional:
     controller: {}

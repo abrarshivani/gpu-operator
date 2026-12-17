@@ -215,18 +215,29 @@ goimports:
 lint:
 	golangci-lint run ./...
 
-BUILD_FLAGS = -ldflags "-s -w -X $(VERSION_PKG).gitCommit=$(GIT_COMMIT) -X $(VERSION_PKG).version=$(VERSION)"
+LDFLAGS = -s -w -X $(VERSION_PKG).gitCommit=$(GIT_COMMIT) -X $(VERSION_PKG).version=$(VERSION)
+BUILD_FLAGS = -ldflags "$(LDFLAGS)"
+# go-nvml dlopens libnvidia-ml at runtime; force lazy binding so the binary starts on hosts without it.
+ifeq ($(shell go env GOOS),linux)
+CGO_BUILD_FLAGS = -ldflags "$(LDFLAGS) -extldflags=-Wl,-z,lazy"
+else
+CGO_BUILD_FLAGS = $(BUILD_FLAGS)
+endif
 build:
 	go build $(BUILD_FLAGS) ./...
 
 cmds: $(CMD_TARGETS)
+# gpu-config-manager loads NVML through cgo; every other command is static.
+CGO_CMDS := gpu-config-manager
 $(CMD_TARGETS): cmd-%:
-	CGO_ENABLED=0 go build $(BUILD_FLAGS) $(COMMAND_BUILD_OPTIONS) $(MODULE)/cmd/$(*)
+	CGO_ENABLED=$(if $(filter $(*),$(CGO_CMDS)),1 go build $(CGO_BUILD_FLAGS),0 go build $(BUILD_FLAGS)) $(COMMAND_BUILD_OPTIONS) $(MODULE)/cmd/$(*)
 
 sync-crds:
 	@echo "- Syncing CRDs into Helm and OLM packages..."
 	cp $(PROJECT_DIR)/config/crd/bases/* $(PROJECT_DIR)/deployments/gpu-operator/crds
 	cp $(PROJECT_DIR)/config/crd/bases/* $(PROJECT_DIR)/bundle/manifests
+	cp $(PROJECT_DIR)/config/crd/external/resource.nvidia.com_*.yaml $(PROJECT_DIR)/deployments/gpu-operator/crds
+	cp $(PROJECT_DIR)/config/crd/external/resource.nvidia.com_*.yaml $(PROJECT_DIR)/bundle/manifests
 
 TOOLS_DIR := $(PROJECT_DIR)/tools
 E2E_TESTS_DIR := $(PROJECT_DIR)/tests/e2e
@@ -311,6 +322,22 @@ build-image:
 		--build-arg BUILD_TIMESTAMP="$(shell date -u +"%Y-%m-%dT%H:%M:%SZ")" \
 		--build-arg GOPROXY="$(GOPROXY)" \
 		--file $(DOCKERFILE) $(CURDIR)
+
+# MUST_GATHER_IMAGE defines the image:tag of the `oc adm must-gather` plugin image.
+MUST_GATHER_IMAGE ?= $(IMAGE_NAME)/must-gather:$(IMAGE_TAG)
+
+.PHONY: build-must-gather-image
+build-must-gather-image:
+		$(DOCKER) build --pull \
+		$(DOCKER_BUILD_OPTIONS) \
+		$(DOCKER_BUILD_PLATFORM_OPTIONS) \
+		--tag $(MUST_GATHER_IMAGE) \
+		--build-arg VERSION="$(VERSION)" \
+		--build-arg GIT_COMMIT="$(GIT_COMMIT)" \
+		--build-arg GIT_COMMIT_SHA_FULL="$(GIT_COMMIT_SHA_FULL)" \
+		--build-arg BUILD_TIMESTAMP="$(shell date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+		--build-arg GOPROXY="$(GOPROXY)" \
+		--file $(CURDIR)/docker/must-gather.Dockerfile $(CURDIR)
 
 # Provide a utility target to build the images to allow for use in external tools.
 # This includes https://github.com/openshift-psap/ci-artifacts

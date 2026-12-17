@@ -59,6 +59,8 @@ type draDriverSpec struct {
 	ImagePath              string
 	InitImagePath          string
 	InitContainerResources *nvidiav1.ResourceRequirements
+	IMEXDaemonLifecycle    string
+	ManagesIMEXDaemons     bool
 }
 
 // dcgmSpec is a wrapper of DCGMSpec with the resolved image path.
@@ -109,8 +111,30 @@ type dcgmExporterRenderData struct {
 	MetricsConfigName            string
 	ServiceMonitorEnabled        bool
 	PodResourcesDir              string
+	ServiceAnnotations           map[string]string
 	ServiceType                  string
 	ServiceInternalTrafficPolicy string
+}
+
+// gpuConfigManagerSpec is a wrapper of GPUConfigManagerSpec with the resolved image
+// path and the GPU configuration manager's configurable environment.
+type gpuConfigManagerSpec struct {
+	Spec      *nvidiav1.GPUConfigManagerSpec
+	ImagePath string
+	Env       []nvidiav1.EnvVar
+}
+
+// gpuConfigManagerRenderData is the templating data for the DRA-stack GPU
+// configuration manager manifests.
+type gpuConfigManagerRenderData struct {
+	GPUConfigManager *gpuConfigManagerSpec
+	// PullSpec carries the image pull policy and secrets.
+	PullSpec   *nvidiav1alpha1.DRADriverSpec
+	HostPaths  *nvidiav1alpha1.HostPathsSpec
+	Daemonsets *nvidiav1.DaemonsetsSpec
+	Namespace  string
+	// OpenshiftVersion gates OpenShift-only objects; empty on vanilla Kubernetes.
+	OpenshiftVersion string
 }
 
 // validatorRenderData is the templating data for the DRA validator manifests. It
@@ -141,9 +165,15 @@ type draDriverRenderData struct {
 	// determined from the resource.k8s.io version served by the cluster.
 	DeviceClassAPIVersion string
 	FeatureGates          map[string]bool
+	MPSSupport            bool
+	PassthroughSupport    bool
 	// GPUsHealthcheckPort and ComputeDomainsHealthcheckPort are the resolved gRPC health
 	// service ports of the two kubelet-plugin containers (the spec value, or the
 	// per-container default); a negative value omits the startup and liveness probes.
 	GPUsHealthcheckPort           int32
 	ComputeDomainsHealthcheckPort int32
+	// GPUConfigGateEnv is spec.gpuConfigManager.env with one entry per name, passed
+	// to the gpu-config init container whether or not the GPU configuration manager
+	// is enabled.
+	GPUConfigGateEnv []nvidiav1.EnvVar
 }

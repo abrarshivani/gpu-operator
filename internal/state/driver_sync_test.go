@@ -35,6 +35,7 @@ import (
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	nvidiav1alpha1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1alpha1"
 	"github.com/NVIDIA/gpu-operator/controllers/clusterinfo"
@@ -377,6 +378,58 @@ func TestSyncCreatesObjects(t *testing.T) {
 	assert.True(t, *ownerRef.Controller)
 }
 
+func TestSyncSecondSyncSendsNoWrites(t *testing.T) {
+	scheme := driverTestScheme(t)
+	var writes []string
+	recordWrite := func(verb string, object client.Object) {
+		kind := object.GetObjectKind().GroupVersionKind().Kind
+		if kind == "" {
+			kind = fmt.Sprintf("%T", object)
+		}
+		writes = append(writes, verb+" "+kind)
+	}
+	fakeClient := newDriverClientWithInterceptors(scheme, interceptor.Funcs{
+		Create: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+			recordWrite("create", object)
+			return wrappedClient.Create(ctx, object, opts...)
+		},
+		Update: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+			recordWrite("update", object)
+			return wrappedClient.Update(ctx, object, opts...)
+		},
+		Patch: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			recordWrite("patch", object)
+			return wrappedClient.Patch(ctx, object, patch, opts...)
+		},
+		Delete: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+			recordWrite("delete", object)
+			return wrappedClient.Delete(ctx, object, opts...)
+		},
+	}, newGPUNode("gpu-node", "driver-a"))
+	driverState := newTestStateDriver(t, fakeClient, scheme)
+	driverCR := newDriverCR("driver-a")
+	catalog := NewInfoCatalog()
+	catalog.Add(InfoTypeHostRoot, "/host")
+	catalog.Add(InfoTypeClusterInfo, fakeClusterInfo{})
+
+	_, err := driverState.Sync(context.Background(), driverCR, catalog)
+	require.NoError(t, err)
+	require.NotEmpty(t, writes, "the first sync creates the objects of the state")
+
+	// No DaemonSet controller runs behind the fake client, so report the scheduled pod that
+	// it would. Otherwise the stale DaemonSet cleanup deletes and recreates the DaemonSet.
+	daemonSets := &appsv1.DaemonSetList{}
+	require.NoError(t, fakeClient.List(context.Background(), daemonSets))
+	require.Len(t, daemonSets.Items, 1)
+	daemonSets.Items[0].Status.DesiredNumberScheduled = 1
+	require.NoError(t, fakeClient.Status().Update(context.Background(), &daemonSets.Items[0]))
+
+	writes = nil
+	_, err = driverState.Sync(context.Background(), driverCR, catalog)
+	require.NoError(t, err)
+	assert.Empty(t, writes, "the second sync must not write objects that did not change")
+}
+
 func TestGetDriverName(t *testing.T) {
 	testCases := []struct {
 		name               string
@@ -395,6 +448,17 @@ func TestGetDriverName(t *testing.T) {
 			assert.Equal(t, testCase.expectedDriverName, getDriverName(driverCR, "ubuntu22.04"))
 		})
 	}
+}
+
+func TestGetDriverSpecTaggedManagerImageWithDigest(t *testing.T) {
+	driverCR := newDriverCR("driver-a")
+	digest := "sha256:" + strings.Repeat("a", 64)
+	driverCR.Spec.Manager.Image = "k8s-driver-manager:v0.6.2"
+	driverCR.Spec.Manager.Version = digest
+
+	spec, err := getDriverSpec(driverCR, nodePool{osTag: "ubuntu22.04"})
+	require.NoError(t, err)
+	assert.Equal(t, "nvcr.io/nvidia/cloud-native/k8s-driver-manager:v0.6.2@"+digest, spec.ManagerImagePath)
 }
 
 func TestGetDriverSpecErrors(t *testing.T) {
@@ -427,7 +491,7 @@ func TestHandleDefaultImagesInObjectsManagerImageSet(t *testing.T) {
 	renderData := getMinimalDriverRenderData()
 	objects := []*unstructured.Unstructured{newDaemonSetUnstructured("ds-a", "test-operator")}
 
-	objectsWithDefaultImages, err := driverState.handleDefaultImagesInObjects(context.Background(), objects, driverCR, *renderData)
+	objectsWithDefaultImages, err := driverState.preserveDriverDaemonSetConfig(context.Background(), objects, driverCR, *renderData)
 	require.NoError(t, err)
 	assert.Equal(t, objects, objectsWithDefaultImages)
 }
@@ -442,7 +506,7 @@ func TestHandleDefaultImagesInObjectsCurrentDaemonSetNotFound(t *testing.T) {
 	renderData := getMinimalDriverRenderData()
 	objects := []*unstructured.Unstructured{newDaemonSetUnstructured("nvidia-gpu-driver-test", "test-operator")}
 
-	objectsWithDefaultImages, err := driverState.handleDefaultImagesInObjects(context.Background(), objects, driverCR, *renderData)
+	objectsWithDefaultImages, err := driverState.preserveDriverDaemonSetConfig(context.Background(), objects, driverCR, *renderData)
 	require.NoError(t, err)
 	assert.Equal(t, objects, objectsWithDefaultImages)
 }

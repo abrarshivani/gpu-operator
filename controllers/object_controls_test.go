@@ -47,10 +47,12 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	gpuv1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1"
 	nvidiav1alpha1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1alpha1"
+	"github.com/NVIDIA/gpu-operator/internal/allocator"
 	"github.com/NVIDIA/gpu-operator/internal/consts"
 )
 
@@ -1194,10 +1196,22 @@ func TestDevicePlugin(t *testing.T) {
 				return
 			}
 
-			// Without a GPUCluster in the cluster, scheduling gates on the deploy label
-			// alone; the mode nodeSelector is rendered only once the DRA stack coexists.
+			// Every DP operand requires its component label and mode absent or device-plugin.
 			require.Equal(t, "true", ds.Spec.Template.Spec.NodeSelector["nvidia.com/gpu.deploy.device-plugin"])
+			require.NotNil(t, ds.Spec.Template.Spec.Affinity)
+			for _, term := range ds.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+				found := false
+				for _, expr := range term.MatchExpressions {
+					if expr.Key == "nvidia.com/gpu.deploy.mode" {
+						found = true
+						require.True(t, expr.Operator == corev1.NodeSelectorOpDoesNotExist || (expr.Operator == corev1.NodeSelectorOpIn && len(expr.Values) == 1 && expr.Values[0] == "device-plugin"))
+					}
+				}
+				require.True(t, found, "each affinity alternative must constrain mode")
+			}
 			require.NotContains(t, ds.Spec.Template.Spec.NodeSelector, "nvidia.com/gpu-operator.resource-allocation.mode")
+
+			require.Equal(t, consts.DevicePluginStack, ds.Spec.Template.Labels[consts.OperandStackLabel])
 
 			configManagerInitPresent := false
 			configManagerSidecarPresent := false
@@ -1292,6 +1306,49 @@ func getVGPUManagerTestOutput(testCase string) map[string]any {
 	}
 
 	return output
+}
+
+// TestClusterPolicySecondStepSendsNoWrites checks that reconciling a ClusterPolicy state whose objects
+// already match the cluster sends no create, update, patch, or delete.
+func TestClusterPolicySecondStepSendsNoWrites(t *testing.T) {
+	baseClient, err := newCluster(cfg.nodes, clusterPolicyController.scheme)
+	require.NoError(t, err)
+	writes := 0
+	countingClient := interceptor.NewClient(baseClient.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+			writes++
+			return wrappedClient.Create(ctx, object, opts...)
+		},
+		Update: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+			writes++
+			return wrappedClient.Update(ctx, object, opts...)
+		},
+		Patch: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			writes++
+			return wrappedClient.Patch(ctx, object, patch, opts...)
+		},
+		Delete: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+			writes++
+			return wrappedClient.Delete(ctx, object, opts...)
+		},
+	})
+
+	// A copy of the shared controller with its own cluster and only the device-plugin state.
+	n := clusterPolicyController
+	n.client = countingClient
+	n.singleton = getDevicePluginTestInput("default")
+	n.controls, n.resources, n.stateNames, n.idx = nil, nil, nil, 0
+	addState(&n, filepath.Join(cfg.root, devicePluginAssetsPath))
+
+	_, err = n.step()
+	require.NoError(t, err)
+	require.Equal(t, 7, writes, "the first step creates each object of the state")
+
+	writes = 0
+	n.idx = 0
+	_, err = n.step()
+	require.NoError(t, err)
+	require.Zero(t, writes, "the second step must not write objects that did not change")
 }
 
 // TestVGPUManager tests that the GPU Operator correctly deploys the driver daemonset
@@ -2069,7 +2126,9 @@ func TestServiceMonitor(t *testing.T) {
 		{
 			description: "dcgm-exporter SM disabled, CRD present -> Disabled (delete if exists)",
 			stateName:   "state-dcgm-exporter",
-			k8sObjects:  []client.Object{serviceMonitorCRD},
+			k8sObjects: []client.Object{serviceMonitorCRD, &promv1.ServiceMonitor{
+				ObjectMeta: metav1.ObjectMeta{Name: testServiceMonitor, Namespace: testNamespace},
+			}},
 			clusterPolicySpec: gpuv1.ClusterPolicySpec{
 				DCGMExporter: gpuv1.DCGMExporterSpec{
 					Enabled:        new(true),
@@ -2277,7 +2336,6 @@ func TestService(t *testing.T) {
 		expectService     bool
 		expectedType      corev1.ServiceType
 		expectedPolicy    *corev1.ServiceInternalTrafficPolicy
-		expectedIP        string // For ClusterIP preservation test
 	}{
 		{
 			description: "create and preprocess",
@@ -2297,7 +2355,7 @@ func TestService(t *testing.T) {
 			expectedPolicy: &localPolicy,
 		},
 		{
-			description: "update preserves ClusterIP",
+			description: "update Service type and internal traffic policy",
 			k8sObjects: []client.Object{&corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{Name: testService, Namespace: testNamespace},
 				Spec: corev1.ServiceSpec{
@@ -2318,7 +2376,6 @@ func TestService(t *testing.T) {
 			expectService:  true,
 			expectedType:   corev1.ServiceTypeNodePort,
 			expectedPolicy: &localPolicy,
-			expectedIP:     "10.0.0.42",
 		},
 		{
 			description: "disabled deletes and returns Disabled",
@@ -2361,9 +2418,6 @@ func TestService(t *testing.T) {
 			if tc.expectedPolicy != nil {
 				require.NotNil(t, found.Spec.InternalTrafficPolicy)
 				require.Equal(t, *tc.expectedPolicy, *found.Spec.InternalTrafficPolicy)
-			}
-			if tc.expectedIP != "" {
-				require.Equal(t, tc.expectedIP, found.Spec.ClusterIP)
 			}
 		})
 	}
@@ -2473,6 +2527,7 @@ func TestRuntimeClasses(t *testing.T) {
 		clusterPolicySpec      gpuv1.ClusterPolicySpec
 		expectedState          gpuv1.State
 		expectedRuntimeClasses []string
+		deletedRuntimeClasses  []string
 	}{
 		{
 			description: "CDI enabled",
@@ -2528,6 +2583,7 @@ func TestRuntimeClasses(t *testing.T) {
 			},
 			expectedState:          gpuv1.Ready,
 			expectedRuntimeClasses: []string{},
+			deletedRuntimeClasses:  []string{"nvidia", "nvidia-legacy", "nvidia-cdi"},
 		},
 	}
 
@@ -2551,7 +2607,68 @@ func TestRuntimeClasses(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, expectedRuntimeClass, rcObject.Name)
 			}
+			for _, deletedRuntimeClass := range test.deletedRuntimeClasses {
+				err := k8sClient.Get(t.Context(), client.ObjectKey{Name: deletedRuntimeClass}, &nodev1.RuntimeClass{})
+				require.True(t, apierrors.IsNotFound(err), "runtime class %q must be deleted", deletedRuntimeClass)
+			}
 
+		})
+	}
+}
+
+func TestRuntimeClassesSecondCallSendsNoWrites(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, nodev1.AddToScheme(scheme))
+	require.NoError(t, nodev1beta1.AddToScheme(scheme))
+	require.NoError(t, gpuv1.AddToScheme(scheme))
+	runtimeClasses := []nodev1.RuntimeClass{
+		{ObjectMeta: metav1.ObjectMeta{Name: "FILLED_BY_OPERATOR"}, Handler: "FILLED_BY_OPERATOR"},
+		{ObjectMeta: metav1.ObjectMeta{Name: "nvidia-cdi"}, Handler: "nvidia-cdi"},
+		{ObjectMeta: metav1.ObjectMeta{Name: "nvidia-legacy"}, Handler: "nvidia-legacy"},
+	}
+
+	testCases := map[string]struct {
+		k8sVersion string
+	}{
+		"node.k8s.io/v1 RuntimeClasses":      {k8sVersion: "v1.33.0"},
+		"node.k8s.io/v1beta1 RuntimeClasses": {k8sVersion: "v1.19.0"},
+	}
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			writes := 0
+			countingClient := interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme).Build(), interceptor.Funcs{
+				Create: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+					writes++
+					return wrappedClient.Create(ctx, object, opts...)
+				},
+				Update: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+					writes++
+					return wrappedClient.Update(ctx, object, opts...)
+				},
+				Delete: func(ctx context.Context, wrappedClient client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+					writes++
+					return wrappedClient.Delete(ctx, object, opts...)
+				},
+			})
+			controller := ClusterPolicyController{
+				client:     countingClient,
+				ctx:        t.Context(),
+				singleton:  &gpuv1.ClusterPolicy{Spec: gpuv1.ClusterPolicySpec{CDI: gpuv1.CDIConfigSpec{Enabled: new(true)}}},
+				scheme:     scheme,
+				resources:  []Resources{{RuntimeClasses: runtimeClasses}},
+				stateNames: []string{"pre-requisites"},
+				k8sVersion: testCase.k8sVersion,
+				logger:     ctrl.Log.WithName("test"),
+			}
+
+			_, err := RuntimeClasses(controller)
+			require.NoError(t, err)
+			require.Equal(t, 3, writes, "the first call creates each RuntimeClass")
+
+			writes = 0
+			_, err = RuntimeClasses(controller)
+			require.NoError(t, err)
+			require.Zero(t, writes, "the second call must not write RuntimeClasses that did not change")
 		})
 	}
 }
@@ -2590,15 +2707,15 @@ func getMIGManagerTestOutput(testCase string) map[string]any {
 		"numDaemonsets":          1,
 		"migManagerImage":        "nvcr.io/nvidia/cloud-native/k8s-mig-manager:v0.5.0",
 		"imagePullSecret":        "ngc-secret",
-		"migConfigVolumePresent": true,
-		"env": map[string]string{
-			"DEFAULT_CONFIG_FILE": "/mig-parted-config/config-default.yaml",
-		},
+		"migConfigVolumePresent": false,
+		"env":                    map[string]string{},
 	}
 
 	switch testCase {
 	case "default":
+		// No config volume
 	case "custom-config":
+		output["migConfigVolumePresent"] = true
 		output["env"] = map[string]string{
 			"CONFIG_FILE": "/mig-parted-config/config.yaml",
 		}
@@ -2675,6 +2792,13 @@ func TestMIGManager(t *testing.T) {
 					t.Fatalf("Expected env is not set for daemonset mig-manager %s->%s", key, value)
 				}
 			}
+			for _, envVar := range ds.Spec.Template.Spec.Containers[mainCtrIdx].Env {
+				if envVar.Name != "CONFIG_FILE" && envVar.Name != "DEFAULT_CONFIG_FILE" {
+					continue
+				}
+				_, expected := tc.output["env"].(map[string]string)[envVar.Name]
+				require.True(t, expected, "Unexpected env %s set for daemonset mig-manager", envVar.Name)
+			}
 
 			// cleanup by deleting all kubernetes objects
 			err = removeState(&clusterPolicyController, clusterPolicyController.idx-1)
@@ -2682,6 +2806,53 @@ func TestMIGManager(t *testing.T) {
 				t.Fatalf("error removing state %v:", err)
 			}
 			clusterPolicyController.idx--
+		})
+	}
+}
+
+func TestRenamedDriverDaemonSetsAreExemptFromModeAffinity(t *testing.T) {
+	for name, tc := range map[string]struct {
+		assetsPath   string
+		templateName string
+		precompiled  bool
+	}{
+		"precompiled driver": {driverAssetsPath, commonDriverDaemonsetName, true},
+		"DTK driver":         {driverAssetsPath, commonDriverDaemonsetName, false},
+		"DTK vGPU manager":   {vGPUManagerAssetsPath, commonVGPUManagerDaemonsetName, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := clusterPolicyController
+			n.singleton = getDriverTestInput("default")
+			if tc.precompiled {
+				n.singleton = getDriverTestInput("precompiled")
+				n.currentKernelVersion = "5.4.0-generic"
+				n.kernelVersionMap = map[string]string{n.currentKernelVersion: "ubuntu22.04"}
+			} else {
+				n.ocpDriverToolkit.enabled = true
+				n.ocpDriverToolkit.currentRhcosVersion = "test-rhcos"
+				n.ocpDriverToolkit.rhcosDriverToolkitImages = map[string]string{"test-rhcos": "example.com/dtk:latest"}
+			}
+			if tc.templateName == commonVGPUManagerDaemonsetName {
+				manager := &n.singleton.Spec.VGPUManager
+				manager.Repository = n.singleton.Spec.Driver.Repository
+				manager.Image = "vgpu-manager"
+				manager.Version = n.singleton.Spec.Driver.Version
+				manager.DriverManager = n.singleton.Spec.Driver.Manager
+			}
+
+			resources, _ := addResourcesControls(&n, filepath.Join(cfg.root, tc.assetsPath))
+			ds := &resources.DaemonSet
+			require.Equal(t, tc.templateName, ds.Name)
+			require.NoError(t, preProcessDaemonSet(ds, n))
+			require.NotEqual(t, tc.templateName, ds.Name, "the transform must rename the DaemonSet")
+			affinity := ds.Spec.Template.Spec.Affinity
+			if affinity != nil && affinity.NodeAffinity != nil && affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
+				for _, term := range affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+					for _, requirement := range term.MatchExpressions {
+						require.NotEqual(t, allocator.ModeLabel, requirement.Key)
+					}
+				}
+			}
 		})
 	}
 }
