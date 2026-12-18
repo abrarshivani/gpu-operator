@@ -21,15 +21,8 @@ import (
 
 	"github.com/NVIDIA/gpu-operator/internal/certification"
 	"github.com/NVIDIA/gpu-operator/internal/certification/k8s"
+	"github.com/NVIDIA/gpu-operator/internal/certification/testsuite/clusterpolicy"
 )
-
-var operandLabels = []string{
-	"nvidia-container-toolkit-daemonset",
-	"nvidia-device-plugin-daemonset",
-	"nvidia-dcgm-exporter",
-	"gpu-feature-discovery",
-	"nvidia-operator-validator",
-}
 
 type Operands struct{}
 
@@ -43,6 +36,13 @@ func (o *Operands) Run(ctx context.Context, clients *k8s.Clients, cfg certificat
 
 	timeout := cfg.ParseTimeout()
 
+	clusterPolicy, err := clients.GetClusterPolicy(ctx)
+	if err != nil {
+		result.Fail("failed to get ClusterPolicy: %v", err)
+		return result
+	}
+	clusterPolicySpec := &clusterPolicy.Spec
+
 	// Check driver pods (skip if driver is disabled or pre-installed on host)
 	if clients.HasDriverPods(ctx, cfg.Namespace) {
 		if err := clients.WaitForPodsReady(ctx, cfg.Namespace, k8s.DriverLabelSelector, timeout); err != nil {
@@ -54,12 +54,28 @@ func (o *Operands) Run(ctx context.Context, clients *k8s.Clients, cfg certificat
 		result.AddDetail("driver pods: skipped (no operator-managed driver pods found)")
 	}
 
-	for _, operand := range operandLabels {
-		if err := clients.WaitForPodReady(ctx, cfg.Namespace, operand, timeout); err != nil {
-			result.Fail("operand %s: %v", operand, err)
+	operands := []struct {
+		appLabel string
+		enabled  bool
+	}{
+		{clusterpolicy.ToolkitAppLabel, clusterPolicySpec.Toolkit.IsEnabled()},
+		{clusterpolicy.DevicePluginAppLabel, clusterPolicySpec.DevicePlugin.IsEnabled()},
+		{clusterpolicy.DCGMExporterAppLabel, clusterPolicySpec.DCGMExporter.IsEnabled()},
+		{clusterpolicy.GFDAppLabel, clusterPolicySpec.GPUFeatureDiscovery.IsEnabled()},
+		// The validator has no enabled field; the operator always deploys it.
+		{clusterpolicy.ValidatorAppLabel, true},
+	}
+
+	for _, operand := range operands {
+		if !operand.enabled {
+			result.AddDetail("%s: skipped (disabled in ClusterPolicy)", operand.appLabel)
+			continue
+		}
+		if err := clients.WaitForPodReady(ctx, cfg.Namespace, operand.appLabel, timeout); err != nil {
+			result.Fail("operand %s: %v", operand.appLabel, err)
 			return result
 		}
-		result.AddDetail("%s: ready", operand)
+		result.AddDetail("%s: ready", operand.appLabel)
 	}
 
 	return result
